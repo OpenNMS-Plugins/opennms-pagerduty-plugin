@@ -81,7 +81,7 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
     private static final String SEND_EVENT_FAILED_UEI = PD_UEI_PREFIX + "/sendEventFailed";
     private static final String SEND_EVENT_SUCCESSFUL_UEI = PD_UEI_PREFIX + "/sendEventSuccessful";
     private static final int SUMMARY_MAX_LENGTH = 1024;
-    private static final ObjectMapper mapper = new ObjectMapper();
+    private static final ObjectMapper mapper = new ObjectMapper().registerModule(new Jdk8Module());
 
     /**
      * JEXL 3.3+ restricts introspection by default, which hides every property of the alarm
@@ -363,7 +363,6 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
             }
         }
         //Add the entire alarm in its own field, overwriting the existing field if one exists
-        mapper.registerModule(new Jdk8Module());
         JsonNode alarmJson = mapper.convertValue(alarm, JsonNode.class);
         payload.getCustomDetails().put("alarm_data", alarmJson);
         return pdEvent;
