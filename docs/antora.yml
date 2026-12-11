@@ -1,10 +1,10 @@
 name: pagerduty
-version: '1.0.3-SNAPSHOT'
+version: '1.0.3'
 title: PagerDuty Plugin
 asciidoc:
   attributes:
-    full-display-version: '1.0.3-SNAPSHOT'
-    release-version: '1.0.2'
+    full-display-version: '1.0.3'
+    release-version: '1.0.3'
     plugin-name: 'PagerDuty Plugin'
 nav:
   - modules/ROOT/nav.adoc
