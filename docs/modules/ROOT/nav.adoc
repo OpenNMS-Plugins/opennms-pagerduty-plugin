@@ -4,6 +4,7 @@
 
 .Installation
 * xref:installation.adoc[Installation]
+* xref:proxy.adoc[Proxy Servers]
 
 .Configuration
 * xref:configuration.adoc[Configuration]
