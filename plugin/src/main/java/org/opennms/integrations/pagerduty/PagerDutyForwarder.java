@@ -32,6 +32,7 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -45,12 +46,7 @@ import java.util.concurrent.Executors;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jdk8.Jdk8Module;
-import org.apache.commons.jexl3.JexlBuilder;
-import org.apache.commons.jexl3.JexlContext;
-import org.apache.commons.jexl3.JexlEngine;
 import org.apache.commons.jexl3.JexlExpression;
-import org.apache.commons.jexl3.MapContext;
-import org.apache.commons.jexl3.introspection.JexlPermissions;
 import org.opennms.integration.api.v1.alarms.AlarmLifecycleListener;
 import org.opennms.integration.api.v1.config.events.AlarmType;
 import org.opennms.integration.api.v1.events.EventForwarder;
@@ -83,22 +79,11 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
     private static final int SUMMARY_MAX_LENGTH = 1024;
     private static final ObjectMapper mapper = new ObjectMapper().registerModule(new Jdk8Module());
 
-    /**
-     * JEXL 3.3+ restricts introspection by default, which hides every property of the alarm
-     * from filter expressions. Allow the OpenNMS Integration API model classes explicitly,
-     * including AlarmType which lives in the config.events package.
-     */
-    private static final JexlEngine JEXL = new JexlBuilder()
-            .permissions(JexlPermissions.RESTRICTED.compose(
-                    "org.opennms.integration.api.v1.model.*",
-                    "org.opennms.integration.api.v1.config.events.*"))
-            .create();
-
     private EventForwarder eventForwarder;
     private final PDClient pdClient;
-    private final PagerDutyPluginConfig pluginConfig;
-    private final PagerDutyServiceConfig serviceConfig;
-    private final JexlExpression jexlFilterExpression;
+    private volatile PagerDutyPluginConfig pluginConfig;
+    private volatile PagerDutyServiceConfig serviceConfig;
+    private volatile JexlExpression jexlFilterExpression;
     private final DelayQueue<PagerDutyForwarderTask> taskQueue;
     private final ExecutorService executor;
 
@@ -111,16 +96,41 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
         this.eventForwarder = Objects.requireNonNull(eventForwarder);
         this.pluginConfig = Objects.requireNonNull(pluginConfig);
         this.serviceConfig = Objects.requireNonNull(serviceConfig);
+        // Compile first: an invalid filter must not leave a thread behind
+        jexlFilterExpression = compileFilter(serviceConfig);
         pdClient = pdClientFactory.getClient();
         taskQueue = new DelayQueue<>();
         executor = Executors.newSingleThreadExecutor(new ThreadFactoryBuilder().setNameFormat("PagerDuty-Forwarder-" + serviceConfig.getPid() + "-%d").build());
         executor.submit(new TaskConsumer());
+    }
 
-        if (!Strings.isNullOrEmpty(serviceConfig.getJexlFilter())) {
-            jexlFilterExpression = createExpression(serviceConfig.getJexlFilter());
-        } else {
-            jexlFilterExpression = null;
+    /**
+     * Applies a new configuration, also to the alarms in the hold-down queue. These keep their
+     * remaining delay, and leave the queue when the new filter does not match them.
+     *
+     * @throws JexlFilterEngine.FilterException if the filter is not valid. The old configuration stays in use.
+     */
+    public synchronized void reconfigure(PagerDutyPluginConfig newPluginConfig, PagerDutyServiceConfig newServiceConfig) {
+        Objects.requireNonNull(newPluginConfig);
+        Objects.requireNonNull(newServiceConfig);
+        jexlFilterExpression = compileFilter(newServiceConfig);
+        pluginConfig = newPluginConfig;
+        serviceConfig = newServiceConfig;
+
+        for (PagerDutyForwarderTask task : new ArrayList<>(taskQueue)) {
+            // When the remove fails, the consumer has the task already and sends it
+            if (taskQueue.remove(task)) {
+                final Alarm alarm = task.getAlarm();
+                final PDEvent pdEvent = processAlarm(alarm);
+                if (pdEvent != null) {
+                    taskQueue.offer(new PagerDutyForwarderTask(task.getFireAfter(), alarm, pdEvent));
+                }
+            }
         }
+    }
+
+    private static JexlExpression compileFilter(PagerDutyServiceConfig config) {
+        return Strings.isNullOrEmpty(config.getJexlFilter()) ? null : JexlFilterEngine.compile(config.getJexlFilter());
     }
 
     private enum FilterResult {
@@ -139,45 +149,24 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
             return FilterResult.FILTERED;
         }
         try {
-            return evaluateExpression(jexlFilterExpression, alarm) ? FilterResult.MATCHED : FilterResult.FILTERED;
-        } catch (FilterEvaluationException e) {
+            return JexlFilterEngine.evaluate(jexlFilterExpression, alarm) ? FilterResult.MATCHED : FilterResult.FILTERED;
+        } catch (JexlFilterEngine.FilterException e) {
             logFilterError(jexlFilterExpression, alarm, e);
             return FilterResult.ERROR;
         }
     }
 
     @Override
-    public void handleNewOrUpdatedAlarm(Alarm alarm) {
-        switch (shouldProcess(alarm)) {
-            case FILTERED:
-                // Remember the alarms that were filtered & not processed, so that we can skip
-                // the deletes as well when we get callbacks for these
-                alarmIdsFiltered.add(alarm.getId());
-                return;
-            case ERROR:
-                // Skip this update, but leave the filtered state alone so that a later delete
-                // still resolves an incident that was already triggered for this alarm
-                return;
-            case MATCHED:
-                break;
-        }
-        // We may of previously filtered the alarm, but decided to process it now
-        alarmIdsFiltered.remove(alarm.getId());
-
-        final PDEvent pdEvent;
-        try {
-            pdEvent = toEvent(alarm);
-        } catch (RuntimeException e) {
-            // Alarmd logs and swallows listener exceptions, so raise the failure event ourselves
-            LOG.warn("Building event for alarm with reduction-key: {} failed.", alarm.getReductionKey(), e);
-            sendFailedEvent(alarm.getReductionKey(), e.toString());
+    public synchronized void handleNewOrUpdatedAlarm(Alarm alarm) {
+        final PDEvent pdEvent = processAlarm(alarm);
+        if (pdEvent == null) {
             return;
         }
 
         String reductionKey = alarm.getReductionKey();
         switch (pdEvent.getEventAction()) {
             case TRIGGER:
-                enqueueTask(pdEvent, reductionKey);
+                enqueueTask(pdEvent, alarm);
                 break;
             case ACKNOWLEDGE:
                 ackEvent(pdEvent, reductionKey);
@@ -188,10 +177,40 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
         }
     }
 
-    private void enqueueTask(PDEvent pdEvent, String reductionKey) {
+    /**
+     * Filters the alarm and builds its event. Returns null when there is nothing to send.
+     */
+    private PDEvent processAlarm(Alarm alarm) {
+        switch (shouldProcess(alarm)) {
+            case FILTERED:
+                // Remember the alarms that were filtered & not processed, so that we can skip
+                // the deletes as well when we get callbacks for these
+                alarmIdsFiltered.add(alarm.getId());
+                return null;
+            case ERROR:
+                // Skip this update, but leave the filtered state alone so that a later delete
+                // still resolves an incident that was already triggered for this alarm
+                return null;
+            case MATCHED:
+                break;
+        }
+        // We may of previously filtered the alarm, but decided to process it now
+        alarmIdsFiltered.remove(alarm.getId());
+
+        try {
+            return toEvent(alarm);
+        } catch (RuntimeException e) {
+            // Alarmd logs and swallows listener exceptions, so raise the failure event ourselves
+            LOG.warn("Building event for alarm with reduction-key: {} failed.", alarm.getReductionKey(), e);
+            sendFailedEvent(alarm.getReductionKey(), e.toString());
+            return null;
+        }
+    }
+
+    private void enqueueTask(PDEvent pdEvent, Alarm alarm) {
         Duration holdDownDelay = serviceConfig.getHoldDownDelay();
-        LOG.debug("Scheduling task to send event for alarm with reduction-key: {}, delay: {}", reductionKey, holdDownDelay);
-        PagerDutyForwarderTask task = new PagerDutyForwarderTask(Instant.now().plus(holdDownDelay), reductionKey, pdEvent);
+        LOG.debug("Scheduling task to send event for alarm with reduction-key: {}, delay: {}", alarm.getReductionKey(), holdDownDelay);
+        PagerDutyForwarderTask task = new PagerDutyForwarderTask(Instant.now().plus(holdDownDelay), alarm, pdEvent);
         taskQueue.offer(task);
     }
 
@@ -274,7 +293,7 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
     }
 
     @Override
-    public void handleDeletedAlarm(int alarmId, String reductionKey) {
+    public synchronized void handleDeletedAlarm(int alarmId, String reductionKey) {
         if (alarmIdsFiltered.remove(alarmId)) {
             // This alarm was filtered out and not forwarded to PD, do not forward the delete
             return;
@@ -379,58 +398,19 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
 
     @Override
     public void close() {
+        executor.shutdownNow();
+        taskQueue.clear();
         try {
             pdClient.close();
         } catch (IOException e) {
             LOG.warn("Error while closing PagerDuty client. Resources may not be cleaned up properly.", e);
         }
-        executor.shutdownNow();
     }
 
-    public static JexlExpression createExpression(String expression) {
-        return JEXL.createExpression(expression);
-    }
-
-    /**
-     * Evaluates the expression against the given alarm.
-     *
-     * @throws FilterEvaluationException if the expression fails or does not evaluate to a boolean
-     */
-    public static boolean evaluateExpression(JexlExpression expression, Alarm alarm) {
-        final JexlContext jc = new MapContext();
-        jc.set("alarm", alarm);
-        final Object result;
-        try {
-            result = expression.evaluate(jc);
-        } catch (RuntimeException e) {
-            // JexlException for most failures, but others such as PatternSyntaxException escape as-is
-            throw new FilterEvaluationException(e.getMessage(), e);
-        }
-        if (result instanceof Boolean) {
-            return (Boolean) result;
-        }
-        throw new FilterEvaluationException("Expression did not evaluate to a boolean, got: " + result, null);
-    }
-
-    public static boolean testAlarmAgainstExpression(JexlExpression expression, Alarm alarm) {
-        try {
-            return evaluateExpression(expression, alarm);
-        } catch (FilterEvaluationException e) {
-            logFilterError(expression, alarm, e);
-            return false;
-        }
-    }
-
-    private static void logFilterError(JexlExpression expression, Alarm alarm, FilterEvaluationException e) {
+    private static void logFilterError(JexlExpression expression, Alarm alarm, JexlFilterEngine.FilterException e) {
         LOG.warn("Failed to evaluate JEXL expression '{}' for alarm with reduction-key: {}: {}",
                 expression.getSourceText(), alarm.getReductionKey(), e.getMessage());
         LOG.debug("JEXL evaluation failure for alarm with reduction-key: {}", alarm.getReductionKey(), e);
-    }
-
-    public static class FilterEvaluationException extends RuntimeException {
-        public FilterEvaluationException(String message, Throwable cause) {
-            super(message, cause);
-        }
     }
 
     private class TaskConsumer implements Runnable {
