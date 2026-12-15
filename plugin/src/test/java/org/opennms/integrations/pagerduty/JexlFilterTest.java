@@ -107,9 +107,39 @@ public class JexlFilterTest {
                 .setSeverity(Severity.MAJOR)
                 .setNode(node)
                 .build();
-        // JEXL denies introspection of java.net, so InetAddress can only be compared through toString()
+        // The form that filters had to use before version 1.1
         assertTrue(matches("alarm.node.ipInterfaces[0].ipAddress.toString() == \"/10.0.0.1\"", alarm));
         assertTrue(matches("alarm.node.ipInterfaces[0].ipAddress.toString() =~ \"/10\\\\.0\\\\..*\"", alarm));
+
+        String ip = "alarm.node.ipInterfaces[0].ipAddress";
+        assertTrue(matches(ip + " == \"10.0.0.1\"", alarm));
+        assertTrue(matches(ip + " == \"/10.0.0.1\"", alarm));
+        assertTrue(matches("\"10.0.0.1\" == " + ip, alarm));
+        assertFalse(matches(ip + " == \"10.0.0.10\"", alarm));
+        assertFalse(matches(ip + " != \"10.0.0.1\"", alarm));
+        assertFalse(matches(ip + " != \"/10.0.0.1\"", alarm));
+        assertTrue(matches(ip + " =~ \"10\\\\..*\"", alarm));
+        assertTrue(matches(ip + " =~ \"/10\\\\..*\"", alarm));
+        assertFalse(matches(ip + " =~ \"192\\\\..*\"", alarm));
+        assertFalse(matches(ip + " !~ \"10\\\\..*\"", alarm));
+    }
+
+    @Test
+    public void errorsGiveThePositionAndNotTheJavaCaller() {
+        assertError("alarm.reductionKey == == \"x\"", "line 1, column ");
+        assertError("alarm.reductionKey ==\n (", "line 2, column ");
+        assertError("alarm.noSuchProperty == \"x\"", "noSuchProperty");
+        assertError("alarm.noSuchProperty == \"x\"", "line 1, column ");
+    }
+
+    private static void assertError(String expression, String expected) {
+        try {
+            JexlFilterEngine.evaluate(JexlFilterEngine.compile(expression), alarm("Requisition-A", Severity.MAJOR));
+            fail("Expected '" + expression + "' to fail");
+        } catch (JexlFilterEngine.FilterException e) {
+            assertTrue(e.getMessage(), e.getMessage().contains(expected));
+            assertFalse(e.getMessage(), e.getMessage().contains("JexlFilterEngine"));
+        }
     }
 
     @Test
@@ -131,15 +161,19 @@ public class JexlFilterTest {
     private static void assertEvaluationFails(String expression, Alarm alarm) {
         assertFalse(matches(expression, alarm));
         try {
-            PagerDutyForwarder.evaluateExpression(PagerDutyForwarder.createExpression(expression), alarm);
+            JexlFilterEngine.evaluate(JexlFilterEngine.compile(expression), alarm);
             fail("Expected evaluation of '" + expression + "' to fail");
-        } catch (PagerDutyForwarder.FilterEvaluationException e) {
+        } catch (JexlFilterEngine.FilterException e) {
             // expected
         }
     }
 
     private static boolean matches(String expression, Alarm alarm) {
-        return PagerDutyForwarder.testAlarmAgainstExpression(PagerDutyForwarder.createExpression(expression), alarm);
+        try {
+            return JexlFilterEngine.evaluate(JexlFilterEngine.compile(expression), alarm);
+        } catch (JexlFilterEngine.FilterException e) {
+            return false;
+        }
     }
 
     private static Alarm alarm(String foreignSource, Severity severity) {
