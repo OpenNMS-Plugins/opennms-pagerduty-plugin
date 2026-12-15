@@ -1,6 +1,6 @@
 site:
   title: OpenNMS PagerDuty Plugin Documentation
-  url: https://github.com/OpenNMS/opennms-pagerduty-plugin
+  url: https://github.com/OpenNMS-Plugins/opennms-pagerduty-plugin
   start_page: pagerduty::index.adoc
 ui:
   bundle:

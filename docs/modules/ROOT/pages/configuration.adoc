@@ -1,33 +1,93 @@
+= Plugin Configuration
 
-= Configuration
+:description: Properties of the OpenNMS PagerDuty plugin: the global settings and the PagerDuty services.
 
-Configure global options (affects all services for this instance):
-[source, console]
+Configure the plugin in the Karaf shell or with files in `$OPENNMS_HOME/etc`.
+A change applies immediately, also to alarms that wait for the xref:alarm-forwarding.adoc#hold-down-timer[hold-down timer].
+
+[#global-settings]
+== Global settings
+
+These settings apply to all services.
+
+[cols="1,2,2"]
+|===
+| Property | Description | Default
+
+| `client`
+| The name of the monitoring system that PagerDuty shows.
+| `OpenNMS`
+
+| `alarmDetailsUrlPattern`
+| The link from PagerDuty to the alarm. `%d` is the alarm ID.
+| `\http://127.0.0.1:8980/opennms/alarm/detail.htm?id=%d`
+|===
+
+Set `alarmDetailsUrlPattern` to the address of your OpenNMS server.
+With the default value, the link in PagerDuty does not work for your users.
+
+[source,console]
 ----
-config:edit org.opennms.plugins.pagerduty
-property-set client OpenNMS
-property-set alarmDetailsUrlPattern 'http://"YOUR-OPENNMS-HOSTNAME"/opennms/alarm/detail.htm?id=%d'
-config:update
+admin@opennms()> config:edit org.opennms.plugins.pagerduty
+admin@opennms()> property-set alarmDetailsUrlPattern 'https://opennms.example.com/opennms/alarm/detail.htm?id=%d'
+admin@opennms()> config:update
 ----
 
-Alternatively, you may manually create the global configuration in a file `$OPENNMS_HOME/etc/org.opennms.plugins.pagerduty.cfg`
+The file for these settings is `$OPENNMS_HOME/etc/org.opennms.plugins.pagerduty.cfg`.
 
-NOTE: Use the IP address or hostname of your OpenNMS {page-component-title} server (e.g., 127.0.0.1:8980 or opennms.yourdomain.com:8980).
+[#services]
+== Services
 
-Configure services:
-[source, console]
+Create one configuration for each PagerDuty service.
+
+[cols="1,2,2"]
+|===
+| Property | Description | Default
+
+| `routingKey`
+| The xref:pagerduty-setup.adoc[integration key] of the PagerDuty service.
+| None. This property is necessary.
+
+| `jexlFilter`
+| The xref:jexl.adoc[JEXL filter] that selects the alarms.
+| None. A service without a filter forwards no alarms.
+
+| `holdDownDelay`
+| The xref:alarm-forwarding.adoc#hold-down-timer[hold-down time], as an ISO-8601 duration such as `PT5M`.
+| No delay
+|===
+
+=== Add a service
+
+Use a different alias for each service. This example uses `core`:
+
+[source,console]
 ----
-config:edit --alias core --factory org.opennms.plugins.pagerduty.services
-property-set routingKey "YOUR-INTEGRATION-KEY-HERE"
-config:update
+admin@opennms()> config:edit --alias core --factory org.opennms.plugins.pagerduty.services
+admin@opennms()> property-set routingKey "YOUR-INTEGRATION-KEY-HERE"
+admin@opennms()> property-set jexlFilter 'alarm.type == "PROBLEM"'
+admin@opennms()> config:update
 ----
 
-You may also manually create service configurations in a file `$OPENNMS_HOME/etc/org.opennms.plugins.pagerduty.services-$ALIAS.cfg`
+The file for this service is `$OPENNMS_HOME/etc/org.opennms.plugins.pagerduty.services-core.cfg`.
 
-NOTE: Use the value of the "Integration Key" as the `routingKey` in the service integrations. +
+=== Change a service
 
-Use a JEXL expression to filter the types of notifications you receive.
-For example,`property-set jexlFilter 'alarm.reductionKey =~ ".*trigger.*"'` will forward only alarms with the label "trigger" to PagerDuty.
-No alarms will forward to PagerDuty until a JEXL expression is configured.   
+. Find the `Pid` of the service:
++
+[source,console]
+----
+admin@opennms()> config:list '(service.factoryPid=org.opennms.plugins.pagerduty.services)'
+----
 
-The plugin supports handling multiple services simultaneously - use a different `alias` for each of these when configuring.
+. Edit the configuration with this `Pid`:
++
+[source,console]
+----
+admin@opennms()> config:edit org.opennms.plugins.pagerduty.services~core
+admin@opennms()> property-set holdDownDelay "PT5M"
+admin@opennms()> config:update
+----
+
+When a property is not valid, the service forwards no alarms.
+The xref:troubleshooting.adoc#no-alarms[log] shows the cause.

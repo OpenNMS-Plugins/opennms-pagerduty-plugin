@@ -1,14 +1,15 @@
+.Getting Started
+* xref:index.adoc[Overview]
+* xref:pagerduty-setup.adoc[PagerDuty Setup]
 
-.About
-* xref:pagerduty.adoc[Introduction]
-
-.Installation
+.Installation & Configuration
 * xref:installation.adoc[Installation]
 * xref:proxy.adoc[Proxy Servers]
+* xref:configuration.adoc[Plugin Configuration]
 
-.Configuration
-* xref:configuration.adoc[Configuration]
+.Features
+* xref:alarm-forwarding.adoc[Alarm Forwarding]
 
-.Operation
-* xref:filtering.adoc[Alarm Filtering]
-* xref:holddown.adoc[Hold Down Timer]
+.Reference
+* xref:jexl.adoc[JEXL Filter Expressions]
+* xref:troubleshooting.adoc[Troubleshooting]

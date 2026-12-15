@@ -1,0 +1,35 @@
+= Troubleshooting
+
+:description: Find the cause when the OpenNMS PagerDuty plugin does not create or resolve incidents.
+
+The plugin writes to `$OPENNMS_HOME/logs/karaf.log`.
+
+[#no-alarms]
+== PagerDuty gets no alarms
+
+. Make sure that the service has a `jexlFilter`. A service without a filter forwards no alarms.
+. Look in the log for `Invalid configuration for pid`. The message shows the cause.
+. Test the filter with xref:jexl.adoc#eval-jexl[eval-jexl].
+. Look for alarms with the UEI `uei.opennms.org/pagerduty/sendEventFailed`. The xref:alarm-forwarding.adoc#failure-events[failure event] shows the cause.
+. Look in the log for `Proxy setting invalid` and correct the xref:proxy.adoc[proxy setting].
+
+== An incident stays open after the alarm clears
+
+The filter does not match the cleared alarm.
+Add `or alarm.severity.id == 2` to a filter for the severity. See the xref:jexl.adoc#rules[filter rules].
+
+== The link to the alarm does not work
+
+Set `alarmDetailsUrlPattern` in the xref:configuration.adoc#global-settings[global settings] to the address of your OpenNMS server.
+
+== Show more log messages
+
+Add these lines to `$OPENNMS_HOME/etc/org.ops4j.pax.logging.cfg`:
+
+[source,properties]
+----
+log4j2.logger.pd-plugin.name = org.opennms.integrations.pagerduty
+log4j2.logger.pd-plugin.level = DEBUG
+log4j2.logger.pd-client.name = org.opennms.pagerduty
+log4j2.logger.pd-client.level = DEBUG
+----
