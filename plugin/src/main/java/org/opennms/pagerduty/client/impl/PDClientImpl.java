@@ -56,8 +56,12 @@ public class PDClientImpl implements PDClient {
     private final OkHttpClient client;
     private final ObjectMapper mapper = new ObjectMapper();
 
-    public PDClientImpl() {
-        this.client = new OkHttpClient();
+    PDClientImpl(ProxyResolver proxyResolver) {
+        this.client = new OkHttpClient.Builder()
+                .proxySelector(proxyResolver)
+                .proxyAuthenticator(proxyResolver.proxyAuthenticator())
+                .addInterceptor(proxyResolver.configurationGuard())
+                .build();
     }
 
     @Override
