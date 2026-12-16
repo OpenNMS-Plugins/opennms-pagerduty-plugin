@@ -42,6 +42,7 @@ import java.util.concurrent.ConcurrentSkipListSet;
 import java.util.concurrent.DelayQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -118,13 +119,11 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
         serviceConfig = newServiceConfig;
 
         for (PagerDutyForwarderTask task : new ArrayList<>(taskQueue)) {
-            // When the remove fails, the consumer has the task already and sends it
-            if (taskQueue.remove(task)) {
-                final Alarm alarm = task.getAlarm();
-                final PDEvent pdEvent = processAlarm(alarm);
-                if (pdEvent != null) {
-                    taskQueue.offer(new PagerDutyForwarderTask(task.getFireAfter(), alarm, pdEvent));
-                }
+            taskQueue.remove(task);
+            final Alarm alarm = task.getAlarm();
+            final PDEvent pdEvent = processAlarm(alarm);
+            if (pdEvent != null) {
+                taskQueue.offer(new PagerDutyForwarderTask(task.getFireAfter(), alarm, pdEvent));
             }
         }
     }
@@ -202,7 +201,7 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
         } catch (RuntimeException e) {
             // Alarmd logs and swallows listener exceptions, so raise the failure event ourselves
             LOG.warn("Building event for alarm with reduction-key: {} failed.", alarm.getReductionKey(), e);
-            sendFailedEvent(alarm.getReductionKey(), e.toString());
+            sendFailedEvent(alarm.getReductionKey(), serviceConfig.getRoutingKey(), e.toString());
             return null;
         }
     }
@@ -212,6 +211,8 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
         LOG.debug("Scheduling task to send event for alarm with reduction-key: {}, delay: {}", alarm.getReductionKey(), holdDownDelay);
         PagerDutyForwarderTask task = new PagerDutyForwarderTask(Instant.now().plus(holdDownDelay), alarm, pdEvent);
         taskQueue.offer(task);
+        // Wake the consumer, because this task can be the first one that is due
+        notifyAll();
     }
 
     private void resolveEvent(PDEvent pdEvent, String reductionKey) {
@@ -241,10 +242,12 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
 
     private void sendPDEvent(String reductionKey, PDEvent pdEvent) {
         LOG.info("Sending event for alarm with reduction-key: {}", reductionKey);
+        // The configuration can change before the request completes
+        final String routingKey = pdEvent.getRoutingKey();
         pdClient.sendEvent(pdEvent).whenComplete((v, ex) -> {
            if (ex != null) {
                LOG.warn("Sending event for alarm with reduction-key: {} failed.", reductionKey, ex);
-               sendFailedEvent(reductionKey, ex.getMessage());
+               sendFailedEvent(reductionKey, routingKey, ex.getMessage());
            } else {
                LOG.info("Event sent successfully for alarm with reduction-key: {}", reductionKey);
                eventForwarder.sendAsync(ImmutableInMemoryEvent.newBuilder()
@@ -256,7 +259,7 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
                                .build())
                        .addParameter(ImmutableEventParameter.newBuilder()
                                .setName("routingKey")
-                               .setValue(serviceConfig.getRoutingKey())
+                               .setValue(routingKey)
                                .build())
                        .addParameter(ImmutableEventParameter.newBuilder()
                                .setName("pid")
@@ -267,7 +270,7 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
         });
     }
 
-    private void sendFailedEvent(String reductionKey, String message) {
+    private void sendFailedEvent(String reductionKey, String routingKey, String message) {
         eventForwarder.sendAsync(ImmutableInMemoryEvent.newBuilder()
                 .setUei(SEND_EVENT_FAILED_UEI)
                 .setSource(PagerDutyForwarder.class.getName())
@@ -283,7 +286,7 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
                         .build())
                 .addParameter(ImmutableEventParameter.newBuilder()
                         .setName("routingKey")
-                        .setValue(serviceConfig.getRoutingKey())
+                        .setValue(routingKey)
                         .build())
                 .addParameter(ImmutableEventParameter.newBuilder()
                         .setName("pid")
@@ -397,7 +400,7 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
     }
 
     @Override
-    public void close() {
+    public synchronized void close() {
         executor.shutdownNow();
         taskQueue.clear();
         try {
@@ -413,6 +416,24 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
         LOG.debug("JEXL evaluation failure for alarm with reduction-key: {}", alarm.getReductionKey(), e);
     }
 
+    /**
+     * Waits for the next task that is due and sends it. The wait releases the lock. The removal and the
+     * send hold it, so that a configuration change or an alarm update cannot come between them.
+     */
+    private synchronized void sendNextTask() throws InterruptedException {
+        PagerDutyForwarderTask task;
+        while ((task = taskQueue.poll()) == null) {
+            final PagerDutyForwarderTask next = taskQueue.peek();
+            if (next == null) {
+                wait();
+            } else {
+                wait(Math.max(1, next.getDelay(TimeUnit.MILLISECONDS)));
+            }
+        }
+        LOG.debug("Received PagerDutyForwarderTask: {}", task);
+        sendPDEvent(task.getReductionKey(), task.getPdEvent());
+    }
+
     private class TaskConsumer implements Runnable {
 
         @Override
@@ -420,9 +441,7 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
             while (true) {
                 try {
                     LOG.debug("Waiting for a task to become available...");
-                    PagerDutyForwarderTask task = taskQueue.take();
-                    LOG.debug("Received PagerDutyForwarderTask: {}", task);
-                    sendPDEvent(task.getReductionKey(), task.getPdEvent());
+                    sendNextTask();
                 } catch (InterruptedException e) {
                     LOG.info("TaskConsumer interrupted. Stopping.");
                     break;

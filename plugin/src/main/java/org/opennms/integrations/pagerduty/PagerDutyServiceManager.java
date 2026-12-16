@@ -120,7 +120,13 @@ public class PagerDutyServiceManager implements ManagedServiceFactory, ManagedSe
                 final Entity entity = new Entity();
                 entity.config = serviceConfig;
                 entity.plugin = new PagerDutyForwarder(eventForwarder, pdClientFactory, pluginConfig, serviceConfig);
-                entity.alarmLifecycleListener = bundleContext.registerService(AlarmLifecycleListener.class, entity.plugin, null);
+                try {
+                    entity.alarmLifecycleListener = bundleContext.registerService(AlarmLifecycleListener.class, entity.plugin, null);
+                } catch (RuntimeException e) {
+                    // The entity is not in the map yet, so nothing else can close the forwarder
+                    entity.plugin.close();
+                    throw e;
+                }
                 entities.put(pid, entity);
                 LOG.info("Successfully started plugin for pid: {}", pid);
             }

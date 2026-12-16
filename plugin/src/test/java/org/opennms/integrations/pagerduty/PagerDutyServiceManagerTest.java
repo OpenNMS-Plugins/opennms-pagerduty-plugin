@@ -30,7 +30,9 @@ package org.opennms.integrations.pagerduty;
 
 import static org.hamcrest.MatcherAssert.assertThat;
 import static org.hamcrest.Matchers.empty;
+import static org.hamcrest.Matchers.endsWith;
 import static org.hamcrest.Matchers.equalTo;
+import static org.hamcrest.Matchers.everyItem;
 import static org.hamcrest.Matchers.hasSize;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
@@ -38,6 +40,7 @@ import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
+import java.lang.reflect.Proxy;
 import java.util.Dictionary;
 import java.util.Hashtable;
 import java.util.List;
@@ -45,7 +48,9 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BooleanSupplier;
+import java.util.stream.Collectors;
 
 import org.junit.After;
 import org.junit.Before;
@@ -54,6 +59,7 @@ import org.opennms.integration.api.v1.alarms.AlarmLifecycleListener;
 import org.opennms.integration.api.v1.config.events.AlarmType;
 import org.opennms.integration.api.v1.events.EventForwarder;
 import org.opennms.integration.api.v1.model.Alarm;
+import org.opennms.integration.api.v1.model.InMemoryEvent;
 import org.opennms.integration.api.v1.model.Severity;
 import org.opennms.integration.api.v1.model.immutables.ImmutableAlarm;
 import org.opennms.pagerduty.client.api.PDClient;
@@ -70,12 +76,15 @@ public class PagerDutyServiceManagerTest {
     private final String pid = "test-" + UUID.randomUUID();
     private final List<PDEvent> sent = new CopyOnWriteArrayList<>();
     private final List<AlarmLifecycleListener> listeners = new CopyOnWriteArrayList<>();
+    private final List<InMemoryEvent> events = new CopyOnWriteArrayList<>();
+    private BundleContext bundleContext;
+    private volatile CompletableFuture<Void> response = CompletableFuture.completedFuture(null);
     private PagerDutyServiceManager manager;
 
     @Before
     @SuppressWarnings("unchecked")
     public void setUp() {
-        BundleContext bundleContext = mock(BundleContext.class);
+        bundleContext = mock(BundleContext.class);
         when(bundleContext.registerService(eq(AlarmLifecycleListener.class), any(AlarmLifecycleListener.class), any()))
                 .thenAnswer(invocation -> {
                     AlarmLifecycleListener listener = invocation.getArgument(1);
@@ -87,9 +96,11 @@ public class PagerDutyServiceManagerTest {
         PDClient client = mock(PDClient.class);
         when(client.sendEvent(any())).thenAnswer(invocation -> {
             sent.add(invocation.getArgument(0));
-            return CompletableFuture.completedFuture(null);
+            return response;
         });
-        manager = new PagerDutyServiceManager(bundleContext, mock(EventForwarder.class), () -> client);
+        EventForwarder eventForwarder = mock(EventForwarder.class);
+        doAnswer(invocation -> events.add(invocation.getArgument(0))).when(eventForwarder).sendAsync(any());
+        manager = new PagerDutyServiceManager(bundleContext, eventForwarder, () -> client);
     }
 
     @After
@@ -181,6 +192,56 @@ public class PagerDutyServiceManagerTest {
     }
 
     @Test
+    public void doesNotSendWithTheOldConfigurationDuringAChange() throws Exception {
+        manager.updated(pid, service("old", MATCH_ALL, "PT0.5S"));
+        AlarmLifecycleListener listener = listeners.get(0);
+        // The change stops at alarm 1 until alarm 2, which is next in the queue, is due
+        AtomicBoolean slow = new AtomicBoolean();
+        listener.handleNewOrUpdatedAlarm(slowAlarm(1, slow));
+        listener.handleNewOrUpdatedAlarm(alarm(2));
+        slow.set(true);
+
+        manager.updated(pid, service("new", MATCH_ALL, "PT0.5S"));
+        slow.set(false);
+        await(() -> sent.size() == 2);
+
+        assertThat(sent.stream().map(PDEvent::getRoutingKey).collect(Collectors.toList()), everyItem(equalTo("new")));
+    }
+
+    @Test
+    public void resultEventsHaveTheRoutingKeyOfTheRequest() throws Exception {
+        for (boolean success : new boolean[] {true, false}) {
+            sent.clear();
+            events.clear();
+            response = new CompletableFuture<>();
+            manager.updated(pid, service("old", MATCH_ALL, null));
+            listeners.get(0).handleNewOrUpdatedAlarm(alarm(1));
+            await(() -> !sent.isEmpty());
+
+            manager.updated(pid, service("new", MATCH_ALL, null));
+            if (success) {
+                response.complete(null);
+            } else {
+                response.completeExceptionally(new Exception("refused"));
+            }
+            await(() -> !events.isEmpty());
+
+            assertThat(events.get(0).getUei(), endsWith(success ? "/sendEventSuccessful" : "/sendEventFailed"));
+            assertThat(events.get(0).getParameterValue("routingKey").orElse(null), equalTo("old"));
+        }
+    }
+
+    @Test
+    public void failedRegistrationLeavesNoThread() throws Exception {
+        when(bundleContext.registerService(eq(AlarmLifecycleListener.class), any(AlarmLifecycleListener.class), any()))
+                .thenThrow(new IllegalStateException("The bundle context is not valid"));
+
+        manager.updated(pid, service("key", MATCH_ALL, null));
+
+        await(() -> threads() == 0);
+    }
+
+    @Test
     public void usesTheDefaultsWithoutGlobalConfiguration() throws Exception {
         manager.updated(null);
         manager.updated(pid, service("key", MATCH_ALL, null));
@@ -221,6 +282,17 @@ public class PagerDutyServiceManagerTest {
 
     private static String key(int id) {
         return "uei.opennms.org/nodes/nodeDown::" + id;
+    }
+
+    /** An alarm that needs one second to give its reduction key while the flag is set. */
+    private static Alarm slowAlarm(int id, AtomicBoolean slow) {
+        Alarm alarm = alarm(id);
+        return (Alarm) Proxy.newProxyInstance(Alarm.class.getClassLoader(), new Class<?>[] {Alarm.class}, (proxy, method, args) -> {
+            if (method.getName().equals("getReductionKey") && slow.compareAndSet(true, false)) {
+                Thread.sleep(1000);
+            }
+            return method.invoke(alarm, args);
+        });
     }
 
     private static Alarm alarm(int id) {
