@@ -56,8 +56,19 @@ public class PDClientImpl implements PDClient {
     private final OkHttpClient client;
     private final ObjectMapper mapper = new ObjectMapper();
 
-    public PDClientImpl() {
-        this.client = new OkHttpClient();
+    PDClientImpl(ProxyResolver proxyResolver) {
+        this.client = httpClient(proxyResolver);
+    }
+
+    static OkHttpClient httpClient(ProxyResolver proxyResolver) {
+        return new OkHttpClient.Builder()
+                .proxySelector(proxyResolver)
+                .proxyAuthenticator(proxyResolver.proxyAuthenticator())
+                .addInterceptor(proxyResolver.configurationGuard())
+                // A redirect changes the POST to a GET and drops the event. It also skips the guard.
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .build();
     }
 
     @Override

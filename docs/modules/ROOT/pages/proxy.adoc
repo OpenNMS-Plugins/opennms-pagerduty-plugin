@@ -1,0 +1,60 @@
+= Proxy Servers
+
+:description: Set the HTTP proxy the OpenNMS PagerDuty plugin uses: JVM properties, environment variables and the hosts that connect directly.
+
+This page applies only when OpenNMS reaches the internet through an HTTP proxy.
+When OpenNMS connects to PagerDuty directly, no proxy setup is necessary.
+
+The plugin has no proxy settings.
+It reads the proxy from the OpenNMS JVM and from the environment of the OpenNMS process.
+
+The plugin uses the first of these values that is set:
+
+. The JVM properties `https.proxyHost` and `https.proxyPort`, with `https.proxyUser` and `https.proxyPassword` for a proxy that needs a login.
+. The environment variable `HTTPS_PROXY`, then `https_proxy`.
+. The default proxy selector of the JVM, for example with `socksProxyHost` or `java.net.useSystemProxies`.
+
+The plugin does not use `HTTP_PROXY`, because all its calls go to an `https://` URL.
+
+A proxy variable holds a URL that starts with `http://`.
+The plugin does not support TLS to the proxy.
+If the first value that is set is an `https://` proxy URL or is invalid, every PagerDuty call stops with an error that names the setting.
+The plugin ignores the values after the first one, also when they are invalid.
+For each alarm that it cannot send, the plugin creates a `uei.opennms.org/pagerduty/sendEventFailed` event with this error.
+Correct the value and restart OpenNMS.
+The proxy only opens a tunnel to `events.pagerduty.com` and does not see the content of the requests.
+
+Put the user and password of a proxy that needs a login in the URL.
+The plugin supports only Basic authentication. It does not support NTLM, Negotiate or Digest.
+Encode special characters in the URL form:
+
+[source,console]
+----
+HTTPS_PROXY=http://svc%40corp:secret@proxy.example.com:3128
+----
+
+Hosts in `NO_PROXY` connect directly.
+The list is comma separated.
+A name or a leading dot matches the host and its subdomains.
+Hosts in the JVM property `http.nonProxyHosts` connect directly too.
+That list is pipe separated, with exact names or `*` wildcards, like the JDK.
+Localhost addresses always connect directly.
+
+Set the values where the OpenNMS JVM sees them.
+With a package installation, add them to `$OPENNMS_HOME/etc/opennms.conf`:
+
+[source,bash]
+----
+export HTTPS_PROXY=http://proxy.example.com:3128
+export NO_PROXY=.internal.example.com
+# or, as JVM properties:
+ADDITIONAL_MANAGER_OPTIONS="$ADDITIONAL_MANAGER_OPTIONS -Dhttps.proxyHost=proxy.example.com -Dhttps.proxyPort=3128"
+----
+
+With a container, set them as environment variables of the container.
+Restart OpenNMS after a change.
+At start, the plugin logs the proxy it uses, without the password:
+
+----
+PagerDuty HTTP proxy: https via proxy.example.com:3128 (user svc@corp) from HTTPS_PROXY
+----

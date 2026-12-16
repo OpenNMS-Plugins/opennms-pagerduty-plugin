@@ -30,11 +30,21 @@ package org.opennms.pagerduty.client.impl;
 
 import org.opennms.pagerduty.client.api.PDClient;
 import org.opennms.pagerduty.client.api.PDClientFactory;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 public class DefaultPDClientFactory implements PDClientFactory {
+    private static final Logger LOG = LoggerFactory.getLogger(DefaultPDClientFactory.class);
+
+    // The proxy comes from the JVM properties and the environment. All services share it.
+    private final ProxyResolver proxyResolver = ProxyResolver.fromEnvironment();
+
+    public DefaultPDClientFactory() {
+        LOG.info("PagerDuty HTTP proxy: {}", proxyResolver.describe());
+    }
 
     @Override
     public PDClient getClient() {
-        return new PDClientImpl();
+        return new PDClientImpl(proxyResolver);
     }
 }
