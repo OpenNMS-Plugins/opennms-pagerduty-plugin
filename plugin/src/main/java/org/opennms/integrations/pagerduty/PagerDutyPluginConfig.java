@@ -31,6 +31,9 @@ package org.opennms.integrations.pagerduty;
 import java.util.Objects;
 
 public class PagerDutyPluginConfig {
+    public static final String DEFAULT_CLIENT = "OpenNMS";
+    public static final String DEFAULT_ALARM_DETAILS_URL_PATTERN = "http://127.0.0.1:8980/opennms/alarm/detail.htm?id=%d";
+
     private final String client;
     private final String alarmDetailsUrlPattern;
 

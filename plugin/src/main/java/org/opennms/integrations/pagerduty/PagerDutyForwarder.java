@@ -32,25 +32,24 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentSkipListSet;
 import java.util.concurrent.DelayQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jdk8.Jdk8Module;
-import org.apache.commons.jexl3.JexlBuilder;
-import org.apache.commons.jexl3.JexlContext;
-import org.apache.commons.jexl3.JexlEngine;
 import org.apache.commons.jexl3.JexlExpression;
-import org.apache.commons.jexl3.MapContext;
-import org.apache.commons.jexl3.introspection.JexlPermissions;
 import org.opennms.integration.api.v1.alarms.AlarmLifecycleListener;
 import org.opennms.integration.api.v1.config.events.AlarmType;
 import org.opennms.integration.api.v1.events.EventForwarder;
@@ -83,22 +82,11 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
     private static final int SUMMARY_MAX_LENGTH = 1024;
     private static final ObjectMapper mapper = new ObjectMapper().registerModule(new Jdk8Module());
 
-    /**
-     * JEXL 3.3+ restricts introspection by default, which hides every property of the alarm
-     * from filter expressions. Allow the OpenNMS Integration API model classes explicitly,
-     * including AlarmType which lives in the config.events package.
-     */
-    private static final JexlEngine JEXL = new JexlBuilder()
-            .permissions(JexlPermissions.RESTRICTED.compose(
-                    "org.opennms.integration.api.v1.model.*",
-                    "org.opennms.integration.api.v1.config.events.*"))
-            .create();
-
     private EventForwarder eventForwarder;
     private final PDClient pdClient;
-    private final PagerDutyPluginConfig pluginConfig;
-    private final PagerDutyServiceConfig serviceConfig;
-    private final JexlExpression jexlFilterExpression;
+    private volatile PagerDutyPluginConfig pluginConfig;
+    private volatile PagerDutyServiceConfig serviceConfig;
+    private volatile JexlExpression jexlFilterExpression;
     private final DelayQueue<PagerDutyForwarderTask> taskQueue;
     private final ExecutorService executor;
 
@@ -107,20 +95,49 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
      */
     private final Set<Integer> alarmIdsFiltered = new ConcurrentSkipListSet<>();
 
+    /**
+     * The reduction keys of the alarms that were triggered in PD and not resolved yet. A later update of such an
+     * alarm can be in the hold-down queue when the alarm clears, and PD must still get the resolve.
+     */
+    private final Set<String> triggeredKeys = new HashSet<>();
+
     public PagerDutyForwarder(EventForwarder eventForwarder, PDClientFactory pdClientFactory, PagerDutyPluginConfig pluginConfig, PagerDutyServiceConfig serviceConfig) {
         this.eventForwarder = Objects.requireNonNull(eventForwarder);
         this.pluginConfig = Objects.requireNonNull(pluginConfig);
         this.serviceConfig = Objects.requireNonNull(serviceConfig);
+        // Compile first: an invalid filter must not leave a thread behind
+        jexlFilterExpression = compileFilter(serviceConfig);
         pdClient = pdClientFactory.getClient();
         taskQueue = new DelayQueue<>();
         executor = Executors.newSingleThreadExecutor(new ThreadFactoryBuilder().setNameFormat("PagerDuty-Forwarder-" + serviceConfig.getPid() + "-%d").build());
         executor.submit(new TaskConsumer());
+    }
 
-        if (!Strings.isNullOrEmpty(serviceConfig.getJexlFilter())) {
-            jexlFilterExpression = createExpression(serviceConfig.getJexlFilter());
-        } else {
-            jexlFilterExpression = null;
+    /**
+     * Applies a new configuration, also to the alarms in the hold-down queue. These keep their
+     * remaining delay, and leave the queue when the new filter does not match them.
+     *
+     * @throws JexlFilterEngine.FilterException if the filter is not valid. The old configuration stays in use.
+     */
+    public synchronized void reconfigure(PagerDutyPluginConfig newPluginConfig, PagerDutyServiceConfig newServiceConfig) {
+        Objects.requireNonNull(newPluginConfig);
+        Objects.requireNonNull(newServiceConfig);
+        jexlFilterExpression = compileFilter(newServiceConfig);
+        pluginConfig = newPluginConfig;
+        serviceConfig = newServiceConfig;
+
+        for (PagerDutyForwarderTask task : new ArrayList<>(taskQueue)) {
+            taskQueue.remove(task);
+            final Alarm alarm = task.getAlarm();
+            final PDEvent pdEvent = processAlarm(alarm);
+            if (pdEvent != null) {
+                taskQueue.offer(new PagerDutyForwarderTask(task.getFireAfter(), alarm, pdEvent));
+            }
         }
+    }
+
+    private static JexlExpression compileFilter(PagerDutyServiceConfig config) {
+        return Strings.isNullOrEmpty(config.getJexlFilter()) ? null : JexlFilterEngine.compile(config.getJexlFilter());
     }
 
     private enum FilterResult {
@@ -139,45 +156,24 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
             return FilterResult.FILTERED;
         }
         try {
-            return evaluateExpression(jexlFilterExpression, alarm) ? FilterResult.MATCHED : FilterResult.FILTERED;
-        } catch (FilterEvaluationException e) {
+            return JexlFilterEngine.evaluate(jexlFilterExpression, alarm) ? FilterResult.MATCHED : FilterResult.FILTERED;
+        } catch (JexlFilterEngine.FilterException e) {
             logFilterError(jexlFilterExpression, alarm, e);
             return FilterResult.ERROR;
         }
     }
 
     @Override
-    public void handleNewOrUpdatedAlarm(Alarm alarm) {
-        switch (shouldProcess(alarm)) {
-            case FILTERED:
-                // Remember the alarms that were filtered & not processed, so that we can skip
-                // the deletes as well when we get callbacks for these
-                alarmIdsFiltered.add(alarm.getId());
-                return;
-            case ERROR:
-                // Skip this update, but leave the filtered state alone so that a later delete
-                // still resolves an incident that was already triggered for this alarm
-                return;
-            case MATCHED:
-                break;
-        }
-        // We may of previously filtered the alarm, but decided to process it now
-        alarmIdsFiltered.remove(alarm.getId());
-
-        final PDEvent pdEvent;
-        try {
-            pdEvent = toEvent(alarm);
-        } catch (RuntimeException e) {
-            // Alarmd logs and swallows listener exceptions, so raise the failure event ourselves
-            LOG.warn("Building event for alarm with reduction-key: {} failed.", alarm.getReductionKey(), e);
-            sendFailedEvent(alarm.getReductionKey(), e.toString());
+    public synchronized void handleNewOrUpdatedAlarm(Alarm alarm) {
+        final PDEvent pdEvent = processAlarm(alarm);
+        if (pdEvent == null) {
             return;
         }
 
         String reductionKey = alarm.getReductionKey();
         switch (pdEvent.getEventAction()) {
             case TRIGGER:
-                enqueueTask(pdEvent, reductionKey);
+                enqueueTask(pdEvent, alarm);
                 break;
             case ACKNOWLEDGE:
                 ackEvent(pdEvent, reductionKey);
@@ -188,16 +184,49 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
         }
     }
 
-    private void enqueueTask(PDEvent pdEvent, String reductionKey) {
+    /**
+     * Filters the alarm and builds its event. Returns null when there is nothing to send.
+     */
+    private PDEvent processAlarm(Alarm alarm) {
+        switch (shouldProcess(alarm)) {
+            case FILTERED:
+                // Remember the alarms that were filtered & not processed, so that we can skip
+                // the deletes as well when we get callbacks for these
+                alarmIdsFiltered.add(alarm.getId());
+                return null;
+            case ERROR:
+                // Skip this update, but leave the filtered state alone so that a later delete
+                // still resolves an incident that was already triggered for this alarm
+                return null;
+            case MATCHED:
+                break;
+        }
+        // We may of previously filtered the alarm, but decided to process it now
+        alarmIdsFiltered.remove(alarm.getId());
+
+        try {
+            return toEvent(alarm);
+        } catch (RuntimeException e) {
+            // Alarmd logs and swallows listener exceptions, so raise the failure event ourselves
+            LOG.warn("Building event for alarm with reduction-key: {} failed.", alarm.getReductionKey(), e);
+            sendFailedEvent(alarm.getReductionKey(), serviceConfig.getRoutingKey(), e.toString());
+            return null;
+        }
+    }
+
+    private void enqueueTask(PDEvent pdEvent, Alarm alarm) {
         Duration holdDownDelay = serviceConfig.getHoldDownDelay();
-        LOG.debug("Scheduling task to send event for alarm with reduction-key: {}, delay: {}", reductionKey, holdDownDelay);
-        PagerDutyForwarderTask task = new PagerDutyForwarderTask(Instant.now().plus(holdDownDelay), reductionKey, pdEvent);
+        LOG.debug("Scheduling task to send event for alarm with reduction-key: {}, delay: {}", alarm.getReductionKey(), holdDownDelay);
+        PagerDutyForwarderTask task = new PagerDutyForwarderTask(Instant.now().plus(holdDownDelay), alarm, pdEvent);
         taskQueue.offer(task);
+        // Wake the consumer, because this task can be the first one that is due
+        notifyAll();
     }
 
     private void resolveEvent(PDEvent pdEvent, String reductionKey) {
         LOG.debug("Resolving alarm with reduction-key: {}", reductionKey);
-        if (dequeueTasks(reductionKey)) {
+        final boolean triggered = triggeredKeys.remove(reductionKey);
+        if (dequeueTasks(reductionKey) && !triggered) {
             return;
         }
         sendPDEvent(reductionKey, pdEvent);
@@ -205,7 +234,7 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
 
     private void ackEvent(PDEvent pdEvent, String reductionKey) {
         LOG.debug("Acknowledging alarm with reduction-key: {}", reductionKey);
-        if (dequeueTasks(reductionKey)) {
+        if (dequeueTasks(reductionKey) && !triggeredKeys.contains(reductionKey)) {
             return;
         }
         sendPDEvent(reductionKey, pdEvent);
@@ -213,7 +242,6 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
 
     private boolean dequeueTasks(String reductionKey) {
         if (taskQueue.removeIf(t -> t.getReductionKey().equals(reductionKey))) {
-            // This alarm wasn't sent to PD yet, and we've now cancelled that task
             LOG.debug("Task removed from queue for reduction-key: {}", reductionKey);
             return true;
         }
@@ -222,10 +250,15 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
 
     private void sendPDEvent(String reductionKey, PDEvent pdEvent) {
         LOG.info("Sending event for alarm with reduction-key: {}", reductionKey);
-        pdClient.sendEvent(pdEvent).whenComplete((v, ex) -> {
+        // The configuration can change before the request completes
+        final String routingKey = pdEvent.getRoutingKey();
+        if (pdEvent.getEventAction() == PDEventAction.TRIGGER) {
+            triggeredKeys.add(reductionKey);
+        }
+        send(pdEvent).whenComplete((v, ex) -> {
            if (ex != null) {
                LOG.warn("Sending event for alarm with reduction-key: {} failed.", reductionKey, ex);
-               sendFailedEvent(reductionKey, ex.getMessage());
+               sendFailedEvent(reductionKey, routingKey, ex.getMessage());
            } else {
                LOG.info("Event sent successfully for alarm with reduction-key: {}", reductionKey);
                eventForwarder.sendAsync(ImmutableInMemoryEvent.newBuilder()
@@ -237,7 +270,7 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
                                .build())
                        .addParameter(ImmutableEventParameter.newBuilder()
                                .setName("routingKey")
-                               .setValue(serviceConfig.getRoutingKey())
+                               .setValue(routingKey)
                                .build())
                        .addParameter(ImmutableEventParameter.newBuilder()
                                .setName("pid")
@@ -248,7 +281,16 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
         });
     }
 
-    private void sendFailedEvent(String reductionKey, String message) {
+    private CompletableFuture<Void> send(PDEvent pdEvent) {
+        try {
+            return pdClient.sendEvent(pdEvent);
+        } catch (RuntimeException e) {
+            // For example when the event cannot be serialized. Report it like all other failures.
+            return CompletableFuture.failedFuture(e);
+        }
+    }
+
+    private void sendFailedEvent(String reductionKey, String routingKey, String message) {
         eventForwarder.sendAsync(ImmutableInMemoryEvent.newBuilder()
                 .setUei(SEND_EVENT_FAILED_UEI)
                 .setSource(PagerDutyForwarder.class.getName())
@@ -264,7 +306,7 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
                         .build())
                 .addParameter(ImmutableEventParameter.newBuilder()
                         .setName("routingKey")
-                        .setValue(serviceConfig.getRoutingKey())
+                        .setValue(routingKey)
                         .build())
                 .addParameter(ImmutableEventParameter.newBuilder()
                         .setName("pid")
@@ -274,12 +316,13 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
     }
 
     @Override
-    public void handleDeletedAlarm(int alarmId, String reductionKey) {
+    public synchronized void handleDeletedAlarm(int alarmId, String reductionKey) {
+        final boolean triggered = triggeredKeys.remove(reductionKey);
         if (alarmIdsFiltered.remove(alarmId)) {
             // This alarm was filtered out and not forwarded to PD, do not forward the delete
             return;
         }
-        if (dequeueTasks(reductionKey)) {
+        if (dequeueTasks(reductionKey) && !triggered) {
             return;
         }
 
@@ -288,7 +331,7 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
         e.setDedupKey(reductionKey);
         e.setRoutingKey(serviceConfig.getRoutingKey());
         LOG.info("Sending clear for deleted alarm with reduction-key: {}", reductionKey);
-        pdClient.sendEvent(e).whenComplete((v,ex) -> {
+        send(e).whenComplete((v,ex) -> {
             if (ex != null) {
                 LOG.warn("Sending event for alarm with reduction-key: {} failed.", reductionKey, ex);
             } else {
@@ -378,59 +421,38 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
     }
 
     @Override
-    public void close() {
+    public synchronized void close() {
+        executor.shutdownNow();
+        taskQueue.clear();
         try {
             pdClient.close();
         } catch (IOException e) {
             LOG.warn("Error while closing PagerDuty client. Resources may not be cleaned up properly.", e);
         }
-        executor.shutdownNow();
     }
 
-    public static JexlExpression createExpression(String expression) {
-        return JEXL.createExpression(expression);
-    }
-
-    /**
-     * Evaluates the expression against the given alarm.
-     *
-     * @throws FilterEvaluationException if the expression fails or does not evaluate to a boolean
-     */
-    public static boolean evaluateExpression(JexlExpression expression, Alarm alarm) {
-        final JexlContext jc = new MapContext();
-        jc.set("alarm", alarm);
-        final Object result;
-        try {
-            result = expression.evaluate(jc);
-        } catch (RuntimeException e) {
-            // JexlException for most failures, but others such as PatternSyntaxException escape as-is
-            throw new FilterEvaluationException(e.getMessage(), e);
-        }
-        if (result instanceof Boolean) {
-            return (Boolean) result;
-        }
-        throw new FilterEvaluationException("Expression did not evaluate to a boolean, got: " + result, null);
-    }
-
-    public static boolean testAlarmAgainstExpression(JexlExpression expression, Alarm alarm) {
-        try {
-            return evaluateExpression(expression, alarm);
-        } catch (FilterEvaluationException e) {
-            logFilterError(expression, alarm, e);
-            return false;
-        }
-    }
-
-    private static void logFilterError(JexlExpression expression, Alarm alarm, FilterEvaluationException e) {
+    private static void logFilterError(JexlExpression expression, Alarm alarm, JexlFilterEngine.FilterException e) {
         LOG.warn("Failed to evaluate JEXL expression '{}' for alarm with reduction-key: {}: {}",
                 expression.getSourceText(), alarm.getReductionKey(), e.getMessage());
         LOG.debug("JEXL evaluation failure for alarm with reduction-key: {}", alarm.getReductionKey(), e);
     }
 
-    public static class FilterEvaluationException extends RuntimeException {
-        public FilterEvaluationException(String message, Throwable cause) {
-            super(message, cause);
+    /**
+     * Waits for the next task that is due and sends it. The wait releases the lock. The removal and the
+     * send hold it, so that a configuration change or an alarm update cannot come between them.
+     */
+    private synchronized void sendNextTask() throws InterruptedException {
+        PagerDutyForwarderTask task;
+        while ((task = taskQueue.poll()) == null) {
+            final PagerDutyForwarderTask next = taskQueue.peek();
+            if (next == null) {
+                wait();
+            } else {
+                wait(Math.max(1, next.getDelay(TimeUnit.MILLISECONDS)));
+            }
         }
+        LOG.debug("Received PagerDutyForwarderTask: {}", task);
+        sendPDEvent(task.getReductionKey(), task.getPdEvent());
     }
 
     private class TaskConsumer implements Runnable {
@@ -440,12 +462,12 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
             while (true) {
                 try {
                     LOG.debug("Waiting for a task to become available...");
-                    PagerDutyForwarderTask task = taskQueue.take();
-                    LOG.debug("Received PagerDutyForwarderTask: {}", task);
-                    sendPDEvent(task.getReductionKey(), task.getPdEvent());
+                    sendNextTask();
                 } catch (InterruptedException e) {
                     LOG.info("TaskConsumer interrupted. Stopping.");
                     break;
+                } catch (RuntimeException e) {
+                    LOG.error("Sending an alarm from the hold-down queue failed. Continuing with the next one.", e);
                 }
             }
         }

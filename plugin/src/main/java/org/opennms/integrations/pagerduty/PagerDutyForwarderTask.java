@@ -34,6 +34,7 @@ import java.util.Objects;
 import java.util.concurrent.Delayed;
 import java.util.concurrent.TimeUnit;
 
+import org.opennms.integration.api.v1.model.Alarm;
 import org.opennms.pagerduty.client.api.PDEvent;
 
 /**
@@ -47,23 +48,31 @@ public class PagerDutyForwarderTask implements Delayed {
     private final Instant fireAfter;
 
     /**
-     * The reductionKey for the underlying alarm.
+     * The alarm to notify about, kept so that a new configuration can be applied to it.
      */
-    private final String reductionKey;
+    private final Alarm alarm;
 
     /**
      * The PagerDuty event to notify about.
      */
     private final PDEvent pdEvent;
 
-    public PagerDutyForwarderTask(Instant fireAfter, String reductionKey, PDEvent pdEvent) {
+    public PagerDutyForwarderTask(Instant fireAfter, Alarm alarm, PDEvent pdEvent) {
         this.fireAfter = fireAfter;
-        this.reductionKey = reductionKey;
+        this.alarm = alarm;
         this.pdEvent = pdEvent;
     }
 
+    public Instant getFireAfter() {
+        return fireAfter;
+    }
+
+    public Alarm getAlarm() {
+        return alarm;
+    }
+
     public String getReductionKey() {
-        return reductionKey;
+        return alarm.getReductionKey();
     }
 
     public PDEvent getPdEvent() {
@@ -90,20 +99,20 @@ public class PagerDutyForwarderTask implements Delayed {
         if (o == null || getClass() != o.getClass()) return false;
         PagerDutyForwarderTask that = (PagerDutyForwarderTask) o;
         return Objects.equals(fireAfter, that.fireAfter) &&
-                Objects.equals(reductionKey, that.reductionKey) &&
+                Objects.equals(alarm, that.alarm) &&
                 Objects.equals(pdEvent, that.pdEvent);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(fireAfter, reductionKey, pdEvent);
+        return Objects.hash(fireAfter, alarm, pdEvent);
     }
 
     @Override
     public String toString() {
         return "PagerDutyForwarderTask{" +
                 "fireAfter=" + fireAfter +
-                ", reductionKey='" + reductionKey + '\'' +
+                ", reductionKey='" + getReductionKey() + '\'' +
                 ", pdEvent=" + pdEvent +
                 '}';
     }

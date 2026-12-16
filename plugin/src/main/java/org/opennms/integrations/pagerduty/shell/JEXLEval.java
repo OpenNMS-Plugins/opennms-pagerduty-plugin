@@ -38,6 +38,7 @@ import org.apache.karaf.shell.api.action.lifecycle.Reference;
 import org.apache.karaf.shell.api.action.lifecycle.Service;
 import org.opennms.integration.api.v1.dao.AlarmDao;
 import org.opennms.integration.api.v1.model.Alarm;
+import org.opennms.integrations.pagerduty.JexlFilterEngine;
 import org.opennms.integrations.pagerduty.PagerDutyForwarder;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -66,7 +67,13 @@ public class JEXLEval implements Action {
 
     @Override
     public Object execute() throws JsonProcessingException {
-        JexlExpression e = PagerDutyForwarder.createExpression(expression);
+        final JexlExpression e;
+        try {
+            e = JexlFilterEngine.compile(expression);
+        } catch (JexlFilterEngine.FilterException ex) {
+            System.out.printf("Invalid expression: %s\n", ex.getMessage());
+            return null;
+        }
 
         boolean alarmIdMatched = false;
         int numAlarmsProcessed = 0;
@@ -84,8 +91,8 @@ public class JEXLEval implements Action {
             boolean didMatch = false;
             String failure = null;
             try {
-                didMatch = PagerDutyForwarder.evaluateExpression(e, alarm);
-            } catch (PagerDutyForwarder.FilterEvaluationException ex) {
+                didMatch = JexlFilterEngine.evaluate(e, alarm);
+            } catch (JexlFilterEngine.FilterException ex) {
                 failure = ex.getMessage();
                 failedAlarmCount++;
                 if (firstFailure == null) {

@@ -187,15 +187,98 @@ public class PagerDutyForwarderTest {
         assertThat(sentEvents, empty());
     }
 
+    /** The alarm updates again before it clears, so an update is in the queue when the clear arrives. */
+    @Test
+    public void resolvesATriggeredAlarmWithAnUpdateInHoldDown() throws Exception {
+        for (String end : new String[] {"clear", "delete"}) {
+            sentEvents.clear();
+            forwarder = forwarder("true", Duration.ofMillis(400));
+            triggerWithAnUpdateInHoldDown();
+
+            if (end.equals("clear")) {
+                forwarder.handleNewOrUpdatedAlarm(alarm(Severity.CLEARED, true));
+            } else {
+                forwarder.handleDeletedAlarm(1, REDUCTION_KEY);
+            }
+            Thread.sleep(700);
+
+            assertThat(end, sentActions(), contains("TRIGGER", "RESOLVE"));
+            forwarder.close();
+        }
+    }
+
+    @Test
+    public void acknowledgesATriggeredAlarmWithAnUpdateInHoldDown() throws Exception {
+        forwarder = forwarder("true", Duration.ofMillis(400));
+        triggerWithAnUpdateInHoldDown();
+
+        forwarder.handleNewOrUpdatedAlarm(ImmutableAlarm.newBuilderFrom(alarm(Severity.MAJOR, true)).setAcknowledged(true).build());
+        Thread.sleep(700);
+
+        assertThat(sentActions(), contains("TRIGGER", "ACKNOWLEDGE"));
+    }
+
+    @Test
+    public void sendsNothingWhenTheAlarmClearsInTheFirstHoldDown() throws Exception {
+        forwarder = forwarder("true", Duration.ofMillis(400));
+
+        // The second outage is after a resolve, so it is a new problem
+        for (int outage = 0; outage < 2; outage++) {
+            forwarder.handleNewOrUpdatedAlarm(alarm(Severity.MAJOR, true));
+            forwarder.handleNewOrUpdatedAlarm(alarm(Severity.MAJOR, true));
+            forwarder.handleNewOrUpdatedAlarm(alarm(Severity.CLEARED, true));
+        }
+        Thread.sleep(700);
+
+        assertThat(sentEvents, empty());
+    }
+
+    @Test
+    public void continuesAfterTheClientThrows() throws Exception {
+        PDClient pdClient = mock(PDClient.class);
+        when(pdClient.sendEvent(any()))
+                .thenThrow(new IllegalStateException("cannot serialize"))
+                .thenAnswer(invocation -> {
+                    sentEvents.add(invocation.getArgument(0));
+                    return CompletableFuture.completedFuture(null);
+                });
+        forwarder = forwarder(pdClient, "true", Duration.ZERO);
+
+        forwarder.handleNewOrUpdatedAlarm(alarm(Severity.MAJOR, true));
+        ArgumentCaptor<InMemoryEvent> captor = ArgumentCaptor.forClass(InMemoryEvent.class);
+        verify(eventForwarder, timeout(5000)).sendAsync(captor.capture());
+        assertThat(captor.getValue().getUei(), equalTo("uei.opennms.org/pagerduty/sendEventFailed"));
+
+        forwarder.handleNewOrUpdatedAlarm(alarm(Severity.MAJOR, true));
+        awaitSentEvents(1);
+        assertThat(sentActions(), contains("TRIGGER"));
+    }
+
+    private void triggerWithAnUpdateInHoldDown() throws Exception {
+        forwarder.handleNewOrUpdatedAlarm(alarm(Severity.MAJOR, true));
+        Thread.sleep(200);
+        forwarder.handleNewOrUpdatedAlarm(alarm(Severity.MAJOR, true));
+        awaitSentEvents(1);
+        assertThat(sentActions(), contains("TRIGGER"));
+    }
+
     private PagerDutyForwarder forwarder(String jexlFilter) {
+        return forwarder(jexlFilter, Duration.ZERO);
+    }
+
+    private PagerDutyForwarder forwarder(String jexlFilter, Duration holdDownDelay) {
         PDClient pdClient = mock(PDClient.class);
         when(pdClient.sendEvent(any())).thenAnswer(invocation -> {
             sentEvents.add(invocation.getArgument(0));
             return CompletableFuture.completedFuture(null);
         });
+        return forwarder(pdClient, jexlFilter, holdDownDelay);
+    }
+
+    private PagerDutyForwarder forwarder(PDClient pdClient, String jexlFilter, Duration holdDownDelay) {
         return new PagerDutyForwarder(eventForwarder, () -> pdClient,
                 new PagerDutyPluginConfig("OpenNMS", "http://localhost:8980/opennms/alarm/detail.htm?id=%d"),
-                new PagerDutyServiceConfig("test", "routing-key", jexlFilter, Duration.ZERO));
+                new PagerDutyServiceConfig("test", "routing-key", jexlFilter, holdDownDelay));
     }
 
     private void awaitSentEvents(int count) throws Exception {

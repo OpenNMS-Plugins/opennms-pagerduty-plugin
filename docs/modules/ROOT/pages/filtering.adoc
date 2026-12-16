@@ -114,10 +114,11 @@ Some alarms have no "clearing" event, so they would stay present in PagerDuty fo
 
 [source, console]
 ----
-admin@opennms> property-set jexlFilter 'alarm.node.ipInterfaces[0].ipAddress.toString() == "/10.0.0.1"'
+admin@opennms> property-set jexlFilter 'alarm.node.ipInterfaces[0].ipAddress == "10.0.0.1"'
 ----
 
-JEXL does not allow access to the methods of `java.net.InetAddress`, so compare its string form instead, which starts with a `/`.
+Use `=~` to match a range with a regular expression, for example `alarm.node.ipInterfaces[0].ipAddress =~ "10\\..*"`.
+Filters with the older form `ipAddress.toString() == "/10.0.0.1"` continue to work.
 
 === Alarms with a given event parameter value
 
