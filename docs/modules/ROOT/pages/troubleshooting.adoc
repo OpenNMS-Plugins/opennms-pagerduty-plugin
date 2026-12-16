@@ -9,6 +9,7 @@ The plugin writes to `$OPENNMS_HOME/logs/karaf.log`.
 
 . Make sure that the service has a `jexlFilter`. A service without a filter forwards no alarms.
 . Look in the log for `Invalid configuration for pid`. The message shows the cause.
+A service that was valid before continues with its previous configuration.
 . Test the filter with xref:jexl.adoc#eval-jexl[eval-jexl].
 . Look for alarms with the UEI `uei.opennms.org/pagerduty/sendEventFailed`. The xref:alarm-forwarding.adoc#failure-events[failure event] shows the cause.
 . Look in the log for `Proxy setting invalid` and correct the xref:proxy.adoc[proxy setting].

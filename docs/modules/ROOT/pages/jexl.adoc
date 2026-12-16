@@ -10,7 +10,7 @@ The filter uses the https://commons.apache.org/proper/commons-jexl/reference/syn
 
 * A service without a filter forwards no alarms. To forward all alarms, use the filter `true`.
 * The result of the filter must be `true` or `false`.
-* A service with a syntax error in its filter forwards no alarms. The log shows the line and the column of the error.
+* A new service with a syntax error in its filter forwards no alarms. A service that runs keeps its previous filter. The log shows the line and the column of the error.
 * When a filter fails for an alarm, the plugin does not send this alarm. The log shows the cause.
 
 IMPORTANT: The filter must also match the alarm after it clears. If not, the incident stays open in PagerDuty.
@@ -120,6 +120,9 @@ Alarms of an address range:
 ----
 alarm.node.ipInterfaces[0].ipAddress =~ "10[.].*"
 ----
+
+With `==` and `!=`, you can use each form of an IPv6 address, such as `fd00::10`.
+With `=~` and `!~`, use the full form, such as `fd00:0:0:0:0:0:0:10`.
 
 A filter from an earlier version that compares `ipAddress.toString()` with `"/10.0.0.1"` continues to work.
 

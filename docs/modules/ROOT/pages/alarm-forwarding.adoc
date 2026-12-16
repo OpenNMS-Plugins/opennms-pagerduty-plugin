@@ -56,7 +56,8 @@ With a hold-down timer, the plugin waits before it creates an incident.
 Set `holdDownDelay` in the xref:configuration.adoc#services[service configuration].
 The value is a https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/time/Duration.html[ISO-8601 duration], such as `PT5M` for five minutes.
 
-When the alarm is cleared, acknowledged or deleted in this time, the plugin sends nothing to PagerDuty.
+When a new alarm is cleared, acknowledged or deleted in this time, the plugin sends nothing to PagerDuty.
+Each later update of the alarm also waits for this time. A clear or an acknowledgment of an open incident does not wait.
 
 Use a delay of some minutes to get the full advantage of the https://docs.opennms.com/horizon/latest/operation/deep-dive/service-assurance/downtime-model.html[downtime model].
 

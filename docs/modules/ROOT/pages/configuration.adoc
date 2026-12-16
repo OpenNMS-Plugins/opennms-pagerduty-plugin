@@ -25,6 +25,7 @@ These settings apply to all services.
 
 Set `alarmDetailsUrlPattern` to the address of your OpenNMS server.
 With the default value, the link in PagerDuty does not work for your users.
+Write a percent sign in the address as `%%`, for example `%%2F`.
 
 [source,console]
 ----
@@ -89,5 +90,6 @@ admin@opennms()> property-set holdDownDelay "PT5M"
 admin@opennms()> config:update
 ----
 
-When a property is not valid, the service forwards no alarms.
+When a change is not valid, the previous configuration stays in use until you correct it or restart OpenNMS.
+A new service with a property that is not valid forwards no alarms.
 The xref:troubleshooting.adoc#no-alarms[log] shows the cause.
