@@ -36,7 +36,7 @@ import org.slf4j.LoggerFactory;
 public class DefaultPDClientFactory implements PDClientFactory {
     private static final Logger LOG = LoggerFactory.getLogger(DefaultPDClientFactory.class);
 
-    // The proxy comes from the JVM properties and the environment, like curl. All services share it.
+    // The proxy comes from the JVM properties and the environment. All services share it.
     private final ProxyResolver proxyResolver = ProxyResolver.fromEnvironment();
 
     public DefaultPDClientFactory() {

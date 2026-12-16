@@ -42,6 +42,7 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
@@ -68,7 +69,12 @@ import org.opennms.integrations.pagerduty.PagerDutyPluginConfig;
 import org.opennms.integrations.pagerduty.PagerDutyServiceConfig;
 import org.opennms.pagerduty.client.api.PDEvent;
 
+import com.sun.net.httpserver.HttpServer;
+
 import okhttp3.Credentials;
+import okhttp3.Request;
+import okhttp3.RequestBody;
+import okhttp3.Response;
 
 /**
  * Sends events to a local proxy that records each CONNECT request. The proxy never opens the
@@ -135,6 +141,31 @@ public class PDClientImplProxyTest {
             assertThat(event.getValue().getParameterValue("message").orElse(""), containsString("HTTPS_PROXY"));
         } finally {
             forwarder.close();
+        }
+    }
+
+    /** The redirect goes to a URL that needs an invalid proxy setting, after the guard has seen the request. */
+    @Test
+    public void doesNotFollowRedirects() throws Exception {
+        for (String location : new String[] {"https://pagerduty.invalid/", "/other"}) {
+            HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0);
+            server.createContext("/", exchange -> {
+                exchange.getResponseHeaders().add("Location", location);
+                exchange.sendResponseHeaders(exchange.getRequestMethod().equals("POST") ? 302 : 200, -1);
+                exchange.close();
+            });
+            server.start();
+            try {
+                Request request = new Request.Builder()
+                        .url("http://127.0.0.1:" + server.getAddress().getPort() + "/")
+                        .post(RequestBody.create(null, "event"))
+                        .build();
+                try (Response response = PDClientImpl.httpClient(resolver("https://proxy.example.com")).newCall(request).execute()) {
+                    assertThat(response.code(), equalTo(302));
+                }
+            } finally {
+                server.stop(0);
+            }
         }
     }
 

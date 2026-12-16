@@ -54,15 +54,16 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 import java.util.function.Supplier;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Resolves the HTTP proxy for outgoing calls from the JVM and the process environment, the
- * way curl and most tools do, so no proxy settings are needed in the plugin.
+ * Resolves the HTTP proxy for outgoing calls from the JVM and the process environment, so no
+ * proxy settings are needed in the plugin.
  *
- * <p>Precedence for an https URL: {@code https.proxyHost} JVM property, then {@code HTTPS_PROXY},
- * then {@code HTTP_PROXY}. For an http URL: {@code http.proxyHost}, then {@code HTTP_PROXY}.
- * Upper and lower case variable names are both accepted. A proxy variable holds a URL such as
+ * <p>Precedence for an https URL: {@code https.proxyHost} JVM property, then {@code HTTPS_PROXY}.
+ * For an http URL: {@code http.proxyHost}, then {@code HTTP_PROXY}.
+ * Upper and lower case variable names are both accepted, upper case first. A proxy variable holds a URL such as
  * {@code http://user:pass@proxy.example.com:3128}; user and password are URL-decoded. Only a
  * plain HTTP proxy is supported: OkHttp does not speak TLS to a proxy. When the first value that is
  * set is an {@code https://} proxy URL or is invalid, the calls that need it stop with an error, see
@@ -76,6 +77,11 @@ public final class ProxyResolver extends ProxySelector {
 
     private static final Logger LOG = LoggerFactory.getLogger(ProxyResolver.class);
     private static final List<Proxy> DIRECT = Collections.singletonList(Proxy.NO_PROXY);
+    /** These always connect directly. They are the first entries of the no-proxy list. */
+    private static final List<String> LOCAL_HOSTS = Collections.unmodifiableList(Arrays.asList("localhost", "127.*", "::1"));
+    // java.net.URI gives no host, user and port when the host name has an underscore
+    private static final Pattern UNDERSCORE_AUTHORITY = Pattern.compile("(?:([^@]*)@)?([A-Za-z0-9._-]+)(?::(\\d{0,5}))?");
+    private static final Pattern BASIC_CHALLENGE = Pattern.compile("(?:^|,)\\s*Basic(?:[\\s,]|$)", Pattern.CASE_INSENSITIVE);
 
     // A URL, a user or a port in a JVM host property. A colon is valid only in an IPv6 literal
     private static final Pattern NOT_A_HOST = Pattern.compile(".*[/@?#\\\\\\s].*");
@@ -141,10 +147,25 @@ public final class ProxyResolver extends ProxySelector {
     static final class NoProxyEntry {
         final String value;
         final boolean matchesSubdomains;
+        /** Set only when the value has a wildcard. */
+        private final Pattern wildcard;
 
         NoProxyEntry(String value, boolean matchesSubdomains) {
             this.value = value;
             this.matchesSubdomains = matchesSubdomains;
+            this.wildcard = value.contains("*") ? Pattern.compile(wildcardToRegex(value)) : null;
+        }
+
+        /** Matches a host name in lower case, or an IP address without brackets. */
+        boolean matches(String host) {
+            if (wildcard != null) {
+                return wildcard.matcher(host).matches();
+            }
+            // A leading dot is a suffix in NO_PROXY. The JDK treats it as a plain name, which matches no host
+            if (matchesSubdomains && value.startsWith(".")) {
+                return host.endsWith(value) || host.equals(value.substring(1));
+            }
+            return host.equals(value) || (matchesSubdomains && host.endsWith("." + value));
         }
 
         @Override
@@ -170,9 +191,8 @@ public final class ProxyResolver extends ProxySelector {
     }
 
     ProxyResolver(Properties properties, Map<String, String> env, Supplier<ProxySelector> defaultSelector) {
-        ProxySetting httpFromEnv = fromEnv(env, "HTTP_PROXY");
-        this.httpsProxy = first(fromJvm(properties, "https", 443), fromEnv(env, "HTTPS_PROXY"), httpFromEnv);
-        this.httpProxy = first(fromJvm(properties, "http", 80), httpFromEnv);
+        this.httpsProxy = first(fromJvm(properties, "https", 443), fromEnv(env, "HTTPS_PROXY"));
+        this.httpProxy = first(fromJvm(properties, "http", 80), fromEnv(env, "HTTP_PROXY"));
         this.noProxy = noProxyList(properties, env);
         this.defaultSelector = defaultSelector;
         for (String scheme : Arrays.asList("https", "http")) {
@@ -259,24 +279,39 @@ public final class ProxyResolver extends ProxySelector {
             // A bare host:port is common; give it a scheme so URI can parse it
             URI uri = URI.create(value.contains("://") ? value : "http://" + value);
             // The value is never printed, since it can carry the proxy password
-            if (uri.getHost() == null) {
+            if (uri.getRawAuthority() == null) {
                 return ProxySetting.invalid(source + " has no host");
             }
             if (!"http".equalsIgnoreCase(uri.getScheme())) {
                 return ProxySetting.invalid(source + " uses " + uri.getScheme() + "://, only an http:// proxy URL is supported");
             }
-            int port = uri.getPort() != -1 ? uri.getPort() : 80;
+            String host = uri.getHost();
+            String userInfo = uri.getRawUserInfo();
+            int port = uri.getPort();
+            if (host == null) {
+                Matcher authority = UNDERSCORE_AUTHORITY.matcher(uri.getRawAuthority());
+                if (!authority.matches()) {
+                    return ProxySetting.invalid(source + " is not a valid proxy URL");
+                }
+                userInfo = authority.group(1);
+                host = authority.group(2);
+                String portValue = trimToNull(authority.group(3));
+                port = portValue != null ? Integer.parseInt(portValue) : -1;
+            }
+            if (port == -1) {
+                port = 80;
+            }
             if (!isValidPort(port)) {
                 return ProxySetting.invalid(source + " port " + port + " is not a valid port");
             }
             String user = null;
             String password = null;
-            if (uri.getRawUserInfo() != null) {
-                String[] parts = uri.getRawUserInfo().split(":", 2);
+            if (userInfo != null) {
+                String[] parts = userInfo.split(":", 2);
                 user = decode(parts[0]);
                 password = parts.length > 1 ? decode(parts[1]) : "";
             }
-            return ProxySetting.valid(new ProxyEntry(uri.getHost(), port, user, password, source));
+            return ProxySetting.valid(new ProxyEntry(host, port, user, password, source));
         } catch (IllegalArgumentException e) {
             return ProxySetting.invalid(source + " is not a valid proxy URL");
         }
@@ -288,7 +323,7 @@ public final class ProxyResolver extends ProxySelector {
 
     private static List<NoProxyEntry> noProxyList(Properties properties, Map<String, String> env) {
         List<NoProxyEntry> entries = new ArrayList<>();
-        for (String local : Arrays.asList("localhost", "127.*", "::1")) {
+        for (String local : LOCAL_HOSTS) {
             entries.add(new NoProxyEntry(local, false));
         }
         String jvm = trimToNull(properties.getProperty("http.nonProxyHosts"));
@@ -352,25 +387,8 @@ public final class ProxyResolver extends ProxySelector {
         if (h.startsWith("[") && h.endsWith("]")) {
             h = h.substring(1, h.length() - 1);
         }
-        for (NoProxyEntry noProxyEntry : noProxy) {
-            String entry = noProxyEntry.value;
-            if ("*".equals(entry)) {
-                return true;
-            }
-            if (entry.contains("*")) {
-                if (Pattern.compile(wildcardToRegex(entry)).matcher(h).matches()) {
-                    return true;
-                }
-                continue;
-            }
-            // A leading dot is a suffix in NO_PROXY. The JDK treats it as a plain name, which matches no host
-            if (noProxyEntry.matchesSubdomains && entry.startsWith(".")) {
-                if (h.endsWith(entry) || h.equals(entry.substring(1))) {
-                    return true;
-                }
-                continue;
-            }
-            if (h.equals(entry) || (noProxyEntry.matchesSubdomains && h.endsWith("." + entry))) {
+        for (NoProxyEntry entry : noProxy) {
+            if (entry.matches(h)) {
                 return true;
             }
         }
@@ -404,6 +422,7 @@ public final class ProxyResolver extends ProxySelector {
     /**
      * Answers a 407 from the proxy with the credentials of the proxy URL, once. A second 407 for
      * the same request means the credentials are wrong, and the call fails instead of looping.
+     * A proxy that does not offer Basic authentication gets no credentials.
      */
     public Authenticator proxyAuthenticator() {
         return (Route route, Response response) -> {
@@ -413,6 +432,11 @@ public final class ProxyResolver extends ProxySelector {
             String header = proxyAuthorizationFor(route != null ? route.address().url().scheme() : null,
                     route != null ? route.proxy() : null);
             if (header == null) {
+                return null;
+            }
+            List<String> challenges = response.headers("Proxy-Authenticate");
+            if (challenges.stream().noneMatch(challenge -> BASIC_CHALLENGE.matcher(challenge).find())) {
+                LOG.warn("The proxy does not offer Basic authentication, the only type that the plugin supports.");
                 return null;
             }
             return response.request().newBuilder().header("Proxy-Authorization", header).build();
@@ -439,14 +463,12 @@ public final class ProxyResolver extends ProxySelector {
             return "not set, the JVM default applies";
         }
         StringBuilder text = new StringBuilder();
-        if (httpsProxy != null) {
-            text.append("https via ").append(httpsProxy);
+        text.append("https ").append(httpsProxy != null ? "via " + httpsProxy : "not set, the JVM default applies");
+        if (httpProxy != null) {
+            text.append(", http via ").append(httpProxy);
         }
-        if (httpProxy != null && httpProxy != httpsProxy) {
-            text.append(text.length() > 0 ? ", " : "").append("http via ").append(httpProxy);
-        }
-        if (noProxy.size() > 3) {
-            text.append(", no proxy for ").append(noProxy.subList(3, noProxy.size()));
+        if (noProxy.size() > LOCAL_HOSTS.size()) {
+            text.append(", no proxy for ").append(noProxy.subList(LOCAL_HOSTS.size(), noProxy.size()));
         }
         return text.toString();
     }

@@ -28,8 +28,12 @@
 
 package org.opennms.pagerduty.client.impl;
 
+import okhttp3.Address;
 import okhttp3.OkHttpClient;
+import okhttp3.Protocol;
 import okhttp3.Request;
+import okhttp3.Response;
+import okhttp3.Route;
 import org.junit.Test;
 
 import java.io.IOException;
@@ -124,6 +128,54 @@ public class ProxyResolverTest {
     }
 
     @Test
+    public void underscoreInTheProxyUrlHostIsAccepted() {
+        ProxyResolver resolver = new ProxyResolver(new Properties(), env("HTTPS_PROXY", "http://svc%40corp:p%3Ass@squid_proxy:3128"));
+        assertNull(resolver.configurationError("https"));
+        assertProxy(resolver.select(PAGERDUTY), "squid_proxy", 3128);
+        assertEquals(okhttp3.Credentials.basic("svc@corp", "p:ss"),
+                resolver.proxyAuthorizationFor("https", resolver.select(PAGERDUTY).get(0)));
+
+        assertProxy(new ProxyResolver(new Properties(), env("HTTPS_PROXY", "squid_proxy")).select(PAGERDUTY), "squid_proxy", 80);
+
+        for (String value : new String[] {"http://squid_proxy:0", "http://squid_proxy:65536", "http://squid_proxy:port",
+                "http://svc:secret@squid_proxy:port"}) {
+            String error = new ProxyResolver(new Properties(), env("HTTPS_PROXY", value)).configurationError("https");
+            assertTrue(value, error != null && error.startsWith("HTTPS_PROXY") && !error.contains("secret"));
+        }
+    }
+
+    @Test
+    public void credentialsAreSentOnlyWhenTheProxyOffersBasic() throws Exception {
+        ProxyResolver resolver = new ProxyResolver(new Properties(), env("HTTPS_PROXY", "http://svc:secret@proxy.example.com:3128"));
+
+        for (String[] offered : new String[][] {{"Basic realm=\"proxy\""}, {"basic"}, {"Negotiate", "Basic realm=\"proxy\""},
+                {"Negotiate, Basic realm=\"proxy\""}}) {
+            Request request = authenticate(resolver, offered);
+            assertEquals(String.join(" + ", offered), okhttp3.Credentials.basic("svc", "secret"), request.header("Proxy-Authorization"));
+        }
+        for (String[] offered : new String[][] {{"NTLM"}, {"Negotiate", "NTLM"}, {"Digest realm=\"Basic access\""}, {}}) {
+            assertNull(String.join(" + ", offered), authenticate(resolver, offered));
+        }
+    }
+
+    private static Request authenticate(ProxyResolver resolver, String... offered) throws IOException {
+        OkHttpClient client = new OkHttpClient();
+        Address address = new Address("events.pagerduty.com", 443, client.dns(), client.socketFactory(), client.sslSocketFactory(),
+                client.hostnameVerifier(), client.certificatePinner(), client.proxyAuthenticator(), null, client.protocols(),
+                client.connectionSpecs(), resolver);
+        Route route = new Route(address, resolver.select(PAGERDUTY).get(0), InetSocketAddress.createUnresolved("proxy.example.com", 3128));
+        Response.Builder response = new Response.Builder()
+                .request(new Request.Builder().url(PAGERDUTY.toString()).build())
+                .protocol(Protocol.HTTP_1_1)
+                .code(407)
+                .message("Proxy Authentication Required");
+        for (String challenge : offered) {
+            response.addHeader("Proxy-Authenticate", challenge);
+        }
+        return resolver.proxyAuthenticator().authenticate(route, response.build());
+    }
+
+    @Test
     public void proxyUrlPortOutOfRangeIsAnError() {
         for (String port : new String[] {"0", "65536"}) {
             ProxyResolver resolver = new ProxyResolver(new Properties(), env("HTTPS_PROXY", "http://proxy.example.com:" + port));
@@ -148,10 +200,11 @@ public class ProxyResolverTest {
     }
 
     @Test
-    public void httpProxyVariableIsTheFallbackForHttpsUrls() {
-        ProxyResolver resolver = new ProxyResolver(new Properties(), env("HTTP_PROXY", "http://proxy.example.com:3128"));
+    public void httpProxyVariableIsNotUsedForHttpsUrls() {
+        ProxyResolver resolver = new ProxyResolver(new Properties(), env("HTTP_PROXY", "http://proxy.example.com:3128"), () -> null);
 
-        assertProxy(resolver.select(PAGERDUTY), "proxy.example.com", 3128);
+        assertEquals(Collections.singletonList(Proxy.NO_PROXY), resolver.select(PAGERDUTY));
+        assertTrue(resolver.describe(), resolver.describe().startsWith("https not set, the JVM default applies, http via "));
         assertProxy(resolver.select(URI.create("http://plain.example.com/")), "proxy.example.com", 3128);
     }
 

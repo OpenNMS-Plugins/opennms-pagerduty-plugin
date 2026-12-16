@@ -6,14 +6,15 @@ This page applies only when OpenNMS reaches the internet through an HTTP proxy.
 When OpenNMS connects to PagerDuty directly, no proxy setup is necessary.
 
 The plugin has no proxy settings.
-It reads the proxy from the OpenNMS JVM and from the environment of the OpenNMS process, in the same way as `curl`.
+It reads the proxy from the OpenNMS JVM and from the environment of the OpenNMS process.
 
 The plugin uses the first of these values that is set:
 
 . The JVM properties `https.proxyHost` and `https.proxyPort`, with `https.proxyUser` and `https.proxyPassword` for a proxy that needs a login.
-. The environment variable `HTTPS_PROXY` or `https_proxy`.
-. The environment variable `HTTP_PROXY` or `http_proxy`.
+. The environment variable `HTTPS_PROXY`, then `https_proxy`.
 . The default proxy selector of the JVM, for example with `socksProxyHost` or `java.net.useSystemProxies`.
+
+The plugin does not use `HTTP_PROXY`, because all its calls go to an `https://` URL.
 
 A proxy variable holds a URL that starts with `http://`.
 The plugin does not support TLS to the proxy.
@@ -24,6 +25,7 @@ Correct the value and restart OpenNMS.
 The proxy only opens a tunnel to `events.pagerduty.com` and does not see the content of the requests.
 
 Put the user and password of a proxy that needs a login in the URL.
+The plugin supports only Basic authentication. It does not support NTLM, Negotiate or Digest.
 Encode special characters in the URL form:
 
 [source,console]
