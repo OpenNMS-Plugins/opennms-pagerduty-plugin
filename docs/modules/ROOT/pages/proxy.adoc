@@ -49,7 +49,8 @@ ADDITIONAL_MANAGER_OPTIONS="$ADDITIONAL_MANAGER_OPTIONS -Dhttps.proxyHost=proxy.
 
 With a container, set them as environment variables of the container.
 Restart OpenNMS after a change.
-At start, the plugin logs the proxy it uses, without the password:
+At start, the plugin logs the proxy it uses, without the password.
+OpenNMS does not show this message by default, so first xref:troubleshooting.adoc#log-messages[show more log messages]:
 
 ----
 PagerDuty HTTP proxy: https via proxy.example.com:3128 (user svc@corp) from HTTPS_PROXY

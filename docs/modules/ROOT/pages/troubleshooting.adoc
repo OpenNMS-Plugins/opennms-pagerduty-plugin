@@ -13,6 +13,7 @@ A service that was valid before continues with its previous configuration.
 . Test the filter with xref:jexl.adoc#eval-jexl[eval-jexl].
 . Look for alarms with the UEI `uei.opennms.org/pagerduty/sendEventFailed`. The xref:alarm-forwarding.adoc#failure-events[failure event] shows the cause.
 . Look in the log for `Proxy setting invalid` and correct the xref:proxy.adoc[proxy setting].
+. Make sure that the `routingKey` is correct. PagerDuty accepts an event with a wrong key of 32 characters, so the plugin reports no failure.
 
 == An incident stays open after the alarm clears
 
@@ -23,6 +24,7 @@ Add `or alarm.severity.id == 2` to a filter for the severity. See the xref:jexl.
 
 Set `alarmDetailsUrlPattern` in the xref:configuration.adoc#global-settings[global settings] to the address of your OpenNMS server.
 
+[#log-messages]
 == Show more log messages
 
 Add these lines to `$OPENNMS_HOME/etc/org.ops4j.pax.logging.cfg`:
