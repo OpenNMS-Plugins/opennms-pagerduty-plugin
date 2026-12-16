@@ -1,68 +1,55 @@
-
 = Installation
+:description: Install the OpenNMS PagerDuty plugin from a release or from source.
 
-== From package
+Install the plugin with its KAR file and enable the Karaf feature.
 
-=== Download the latest release from https://github.com/OpenNMS/opennms-pagerduty-plugin/releases/[GitHub]:
-[source, console]
-----
-mkdir pager-duty-plugin && cd pager-duty-plugin
-wget https://github.com/OpenNMS/opennms-pagerduty-plugin/releases/latest/download/opennms-pagerduty-plugin.tar.gz
-----
+== Get the KAR file
 
-=== Extract the archive and verify the checksum:
-[source, console]
-----
-tar xzf opennms-pagerduty-plugin.tar.gz
-shasum -c shasum256.txt
-----
+=== From a release
 
-=== Copy the kar file to your deploy folder:
-[source, console]
-----
-cp opennms-pagerduty-plugin-*.kar ${OPENNMS_HOME}/deploy
-----
+Download the file `opennms-pagerduty-plugin-<version>.kar` from the https://github.com/OpenNMS-Plugins/opennms-pagerduty-plugin/releases/latest[latest release] on GitHub.
 
-=== Configure the plugin to be installed when OpenNMS starts:
-[source, console]
-----
-echo 'opennms-plugins-pagerduty wait-for-kar=opennms-pagerduty-plugin' | sudo tee ${OPENNMS_HOME}/etc/featuresBoot.d/pagerduty.boot
-----
+=== From source
 
-=== Access the https://opennms.discourse.group/t/karaf-cli-cheat-sheet/149[Karaf shell] and install the feature manually to avoid having to restart:
-[source, console]
+. Clone the repository and check out a release:
++
+[source,console,subs="attributes"]
 ----
-feature:install opennms-plugins-pagerduty
-----
-
-== From source
-
-=== Clone the plugin repository:
-[source, console]
-----
-git clone http://github.com/opennms/opennms-pagerduty-plugin
-----
-
-=== Checkout a release tag:
-[source, console, subs="attributes"]
-----
+git clone https://github.com/OpenNMS-Plugins/opennms-pagerduty-plugin.git
+cd opennms-pagerduty-plugin
 git checkout v{release-version}
 ----
 
-=== Compile:
-[source, console]
+. Build the plugin and go to the directory of the KAR file:
++
+[source,console]
 ----
 mvn clean install
+cd assembly/kar/target
 ----
 
-=== Copy the kar file to your deploy folder:
-[source, console]
+== Deploy the KAR file
+
+. Copy the KAR file to the `deploy` directory of OpenNMS:
++
+[source,console]
 ----
 cp opennms-pagerduty-plugin-*.kar ${OPENNMS_HOME}/deploy
 ----
 
-=== Configure the plugin to be installed when OpenNMS starts:
-[source, console]
+. To load the plugin at each start, add it to `featuresBoot.d`:
++
+[source,console]
 ----
 echo 'opennms-plugins-pagerduty wait-for-kar=opennms-pagerduty-plugin' | sudo tee ${OPENNMS_HOME}/etc/featuresBoot.d/pagerduty.boot
 ----
+
+. Install the feature in the Karaf shell. No restart is necessary:
++
+[source,console]
+----
+ssh -p 8101 admin@localhost
+admin@opennms()> feature:install opennms-plugins-pagerduty
+----
+
+Next, xref:configuration.adoc[configure the plugin].

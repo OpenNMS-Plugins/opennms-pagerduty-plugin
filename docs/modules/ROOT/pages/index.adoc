@@ -1,11 +1,31 @@
-= User's Guide to the OpenNMS PagerDuty Plugin
-:imagesdir: ../assets/images
+= OpenNMS PagerDuty Plugin
 :!sectids:
+:description: The OpenNMS PagerDuty plugin sends alarms to PagerDuty, where they become incidents.
 
-:description: Learn about the OpenNMS PagerDuty plugin, which forwards alarms to PagerDuty to create incidents.
+The plugin creates PagerDuty incidents from OpenNMS alarms.
+It uses the https://developer.pagerduty.com/docs/events-api-v2/overview/[PagerDuty Events API v2].
 
-[options="autowidth"]
+== Features
+
+[cols="1,3"]
 |===
-|Version:     |{full-display-version}
-|Last update: |{docdatetime}
+| Feature | Description
+
+| xref:alarm-forwarding.adoc[Alarm forwarding]
+| Create, acknowledge and resolve PagerDuty incidents from OpenNMS alarms.
+
+| xref:jexl.adoc[Alarm filter]
+| Select the alarms that each PagerDuty service gets.
+
+| xref:alarm-forwarding.adoc#hold-down-timer[Hold-down timer]
+| Wait before the plugin sends an alarm, so that a short problem creates no incident.
+
+| xref:configuration.adoc#services[More than one service]
+| Send alarms to different PagerDuty services, each with its own filter.
 |===
+
+== Requirements
+
+* OpenNMS Horizon 35 or later, with Java 17.
+* A PagerDuty service with an xref:pagerduty-setup.adoc[Events API v2 integration].
+* A connection from OpenNMS to `https://events.pagerduty.com`, direct or through a xref:proxy.adoc[proxy].

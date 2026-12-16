@@ -1,0 +1,18 @@
+= PagerDuty Setup
+:description: Create an Events API v2 integration in PagerDuty and get its integration key.
+
+The plugin sends alarms to an Events API v2 integration of a PagerDuty service.
+The integration key identifies it.
+
+. In PagerDuty, open the service that gets the alarms, or create one.
+. Select the *Integrations* tab.
+. Add an integration of the type *Events API v2*.
+. Copy the *Integration Key*.
++
+image::pd-service.png[The Integrations tab of a PagerDuty service with the integration key]
+
+Use this key as the `routingKey` in the xref:configuration.adoc#services[plugin configuration].
+
+NOTE: Keep the integration key secret. Each person who has the key can create incidents in your service.
+
+To send alarms to more than one PagerDuty service, create an integration in each service.

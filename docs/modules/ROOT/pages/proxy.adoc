@@ -1,5 +1,4 @@
 = Proxy Servers
-
 :description: Set the HTTP proxy the OpenNMS PagerDuty plugin uses: JVM properties, environment variables and the hosts that connect directly.
 
 This page applies only when OpenNMS reaches the internet through an HTTP proxy.
@@ -53,7 +52,8 @@ ADDITIONAL_MANAGER_OPTIONS="$ADDITIONAL_MANAGER_OPTIONS -Dhttps.proxyHost=proxy.
 
 With a container, set them as environment variables of the container.
 Restart OpenNMS after a change.
-At start, the plugin logs the proxy it uses, without the password:
+At start, the plugin logs the proxy it uses, without the password.
+OpenNMS does not show this message by default, so first xref:troubleshooting.adoc#log-messages[show more log messages]:
 
 ----
 PagerDuty HTTP proxy: https via proxy.example.com:3128 (user svc@corp) from HTTPS_PROXY

@@ -1,0 +1,76 @@
+= Alarm Forwarding
+:description: How the OpenNMS PagerDuty plugin turns alarms into PagerDuty incidents, the hold-down timer and the failure events.
+
+The plugin sends each alarm that matches the xref:jexl.adoc[filter] of a service to PagerDuty.
+PagerDuty uses the reduction key of the alarm as the `dedup_key`, so one alarm is one PagerDuty alert.
+
+[cols="2,1"]
+|===
+| OpenNMS alarm | PagerDuty action
+
+| New or updated alarm
+| Trigger
+
+| Acknowledged alarm
+| Acknowledge
+
+| Cleared alarm, or an alarm of the type `RESOLUTION`
+| Resolve
+
+| Deleted alarm
+| Resolve
+|===
+
+== Event content
+
+[cols="1,3"]
+|===
+| PagerDuty field | Value
+
+| `summary`
+| The log message of the alarm, up to 1024 characters.
+
+| `source`
+| The node label, or `unknown` for an alarm without a node.
+
+| `severity`
+| `critical` for Critical, `error` for Major and Minor, `warning` for Warning, `info` for all other severities.
+
+| `component`
+| The type and the instance of the managed object, if the alarm has them.
+
+| `custom_details`
+| The parameters of the last event, `nodeLabel`, `node_categories`, `node_ipAddress`, and the full alarm in `alarm_data`.
+
+| `client`, `client_url`
+| The values from the xref:configuration.adoc#global-settings[global settings].
+|===
+
+[#hold-down-timer]
+== Hold-down timer
+
+Some problems go away in a short time, for example a short outage that a service poller finds.
+With a hold-down timer, the plugin waits before it creates an incident.
+
+Set `holdDownDelay` in the xref:configuration.adoc#services[service configuration].
+The value is a https://docs.oracle.com/en/java/javase/17/docs/api/java.base/java/time/Duration.html[ISO-8601 duration], such as `PT5M` for five minutes.
+
+When a new alarm is cleared, acknowledged or deleted in this time, the plugin sends nothing to PagerDuty.
+Each later update of the alarm also waits for this time. A clear or an acknowledgment of an open incident does not wait.
+
+Use a delay of some minutes to get the full advantage of the https://docs.opennms.com/horizon/latest/operation/deep-dive/service-assurance/downtime-model.html[downtime model].
+
+NOTE: When OpenNMS stops, the alarms that wait for the timer are lost.
+
+[#failure-events]
+== Result events
+
+The plugin creates an OpenNMS event for the result:
+
+* `uei.opennms.org/pagerduty/sendEventFailed`: PagerDuty did not get the alarm. This event creates a Critical alarm. The `message` parameter shows the cause.
+* `uei.opennms.org/pagerduty/sendEventSuccessful`: PagerDuty got the alarm. This event clears the failure alarm.
+
+Use the failure alarm to start a different notification method.
+The plugin does not try again after a failure. When the alarm changes, the plugin sends the new state.
+
+For a deleted alarm, the plugin writes the result to the log only.
