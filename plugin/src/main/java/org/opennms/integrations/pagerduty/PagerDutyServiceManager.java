@@ -31,6 +31,7 @@ package org.opennms.integrations.pagerduty;
 import java.time.Duration;
 import java.time.format.DateTimeParseException;
 import java.util.Dictionary;
+import java.util.IllegalFormatException;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -99,18 +100,26 @@ public class PagerDutyServiceManager implements ManagedServiceFactory, ManagedSe
     @Override
     public synchronized void updated(Dictionary<String, ?> properties) {
         final Map<String, String> props = toMap(properties);
+        final String urlPattern = props.getOrDefault(ALARM_DETAILS_URL_PATTERN_PROP, PagerDutyPluginConfig.DEFAULT_ALARM_DETAILS_URL_PATTERN);
+        try {
+            // Each alarm would fail with this pattern, also the alarms in the hold-down queues
+            String.format(urlPattern, 0);
+        } catch (IllegalFormatException e) {
+            LOG.error("Invalid global configuration: {} '{}' is not a valid format ({}). Write a percent sign as %%. "
+                    + "The previous global configuration stays in use.", ALARM_DETAILS_URL_PATTERN_PROP, urlPattern, e.getMessage());
+            return;
+        }
         pluginConfig = new PagerDutyPluginConfig(
-                props.getOrDefault(CLIENT_PROP, PagerDutyPluginConfig.DEFAULT_CLIENT),
-                props.getOrDefault(ALARM_DETAILS_URL_PATTERN_PROP, PagerDutyPluginConfig.DEFAULT_ALARM_DETAILS_URL_PATTERN));
+                props.getOrDefault(CLIENT_PROP, PagerDutyPluginConfig.DEFAULT_CLIENT), urlPattern);
         LOG.info("Global configuration: client={}, alarmDetailsUrlPattern={}", pluginConfig.getClient(), pluginConfig.getAlarmDetailsUrlPattern());
         entities.values().forEach(entity -> entity.plugin.reconfigure(pluginConfig, entity.config));
     }
 
     @Override
     public synchronized void updated(String pid, Dictionary<String, ?> properties) {
+        final Entity existing = entities.get(pid);
         try {
             final PagerDutyServiceConfig serviceConfig = toServiceConfig(pid, toMap(properties));
-            final Entity existing = entities.get(pid);
             if (existing != null) {
                 LOG.info("Updating existing plugin for pid: {}", pid);
                 existing.plugin.reconfigure(pluginConfig, serviceConfig);
@@ -131,9 +140,11 @@ public class PagerDutyServiceManager implements ManagedServiceFactory, ManagedSe
                 LOG.info("Successfully started plugin for pid: {}", pid);
             }
         } catch (RuntimeException e) {
-            LOG.error("Invalid configuration for pid: {}. This service forwards no alarms. {}", pid, e.getMessage());
+            // A service that runs keeps its alarms in hold-down, and can still resolve its open incidents
+            LOG.error("Invalid configuration for pid: {}. {} {}", pid,
+                    existing != null ? "The previous configuration of this service stays in use." : "This service forwards no alarms.",
+                    e.getMessage());
             LOG.debug("Invalid configuration for pid: {}", pid, e);
-            deleted(pid);
         }
     }
 

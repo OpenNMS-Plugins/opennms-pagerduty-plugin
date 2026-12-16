@@ -33,11 +33,13 @@ import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentSkipListSet;
 import java.util.concurrent.DelayQueue;
 import java.util.concurrent.ExecutorService;
@@ -92,6 +94,12 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
      * Used to track alarms that were filtered and not forwarded to PD.
      */
     private final Set<Integer> alarmIdsFiltered = new ConcurrentSkipListSet<>();
+
+    /**
+     * The reduction keys of the alarms that were triggered in PD and not resolved yet. A later update of such an
+     * alarm can be in the hold-down queue when the alarm clears, and PD must still get the resolve.
+     */
+    private final Set<String> triggeredKeys = new HashSet<>();
 
     public PagerDutyForwarder(EventForwarder eventForwarder, PDClientFactory pdClientFactory, PagerDutyPluginConfig pluginConfig, PagerDutyServiceConfig serviceConfig) {
         this.eventForwarder = Objects.requireNonNull(eventForwarder);
@@ -217,7 +225,8 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
 
     private void resolveEvent(PDEvent pdEvent, String reductionKey) {
         LOG.debug("Resolving alarm with reduction-key: {}", reductionKey);
-        if (dequeueTasks(reductionKey)) {
+        final boolean triggered = triggeredKeys.remove(reductionKey);
+        if (dequeueTasks(reductionKey) && !triggered) {
             return;
         }
         sendPDEvent(reductionKey, pdEvent);
@@ -225,7 +234,7 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
 
     private void ackEvent(PDEvent pdEvent, String reductionKey) {
         LOG.debug("Acknowledging alarm with reduction-key: {}", reductionKey);
-        if (dequeueTasks(reductionKey)) {
+        if (dequeueTasks(reductionKey) && !triggeredKeys.contains(reductionKey)) {
             return;
         }
         sendPDEvent(reductionKey, pdEvent);
@@ -233,7 +242,6 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
 
     private boolean dequeueTasks(String reductionKey) {
         if (taskQueue.removeIf(t -> t.getReductionKey().equals(reductionKey))) {
-            // This alarm wasn't sent to PD yet, and we've now cancelled that task
             LOG.debug("Task removed from queue for reduction-key: {}", reductionKey);
             return true;
         }
@@ -244,7 +252,10 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
         LOG.info("Sending event for alarm with reduction-key: {}", reductionKey);
         // The configuration can change before the request completes
         final String routingKey = pdEvent.getRoutingKey();
-        pdClient.sendEvent(pdEvent).whenComplete((v, ex) -> {
+        if (pdEvent.getEventAction() == PDEventAction.TRIGGER) {
+            triggeredKeys.add(reductionKey);
+        }
+        send(pdEvent).whenComplete((v, ex) -> {
            if (ex != null) {
                LOG.warn("Sending event for alarm with reduction-key: {} failed.", reductionKey, ex);
                sendFailedEvent(reductionKey, routingKey, ex.getMessage());
@@ -268,6 +279,15 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
                        .build());
            }
         });
+    }
+
+    private CompletableFuture<Void> send(PDEvent pdEvent) {
+        try {
+            return pdClient.sendEvent(pdEvent);
+        } catch (RuntimeException e) {
+            // For example when the event cannot be serialized. Report it like all other failures.
+            return CompletableFuture.failedFuture(e);
+        }
     }
 
     private void sendFailedEvent(String reductionKey, String routingKey, String message) {
@@ -297,11 +317,12 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
 
     @Override
     public synchronized void handleDeletedAlarm(int alarmId, String reductionKey) {
+        final boolean triggered = triggeredKeys.remove(reductionKey);
         if (alarmIdsFiltered.remove(alarmId)) {
             // This alarm was filtered out and not forwarded to PD, do not forward the delete
             return;
         }
-        if (dequeueTasks(reductionKey)) {
+        if (dequeueTasks(reductionKey) && !triggered) {
             return;
         }
 
@@ -310,7 +331,7 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
         e.setDedupKey(reductionKey);
         e.setRoutingKey(serviceConfig.getRoutingKey());
         LOG.info("Sending clear for deleted alarm with reduction-key: {}", reductionKey);
-        pdClient.sendEvent(e).whenComplete((v,ex) -> {
+        send(e).whenComplete((v,ex) -> {
             if (ex != null) {
                 LOG.warn("Sending event for alarm with reduction-key: {} failed.", reductionKey, ex);
             } else {
@@ -445,6 +466,8 @@ public class PagerDutyForwarder implements AlarmLifecycleListener, Closeable {
                 } catch (InterruptedException e) {
                     LOG.info("TaskConsumer interrupted. Stopping.");
                     break;
+                } catch (RuntimeException e) {
+                    LOG.error("Sending an alarm from the hold-down queue failed. Continuing with the next one.", e);
                 }
             }
         }

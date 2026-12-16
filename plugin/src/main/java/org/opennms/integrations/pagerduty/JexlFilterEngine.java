@@ -29,6 +29,7 @@
 package org.opennms.integrations.pagerduty;
 
 import java.net.InetAddress;
+import java.net.UnknownHostException;
 import java.util.regex.Pattern;
 
 import org.apache.commons.jexl3.JexlArithmetic;
@@ -47,16 +48,34 @@ import org.opennms.integration.api.v1.model.Alarm;
  */
 public final class JexlFilterEngine {
 
+    private static final Pattern IPV6_CHARACTERS = Pattern.compile("[0-9A-Fa-f.]*:[0-9A-Fa-f:.]*");
+
     /**
      * Compares an IP address as "10.0.0.1" and as "/10.0.0.1". The second form is the toString()
-     * of an InetAddress, which filters had to use before version 1.1.
+     * of an InetAddress, which filters had to use before version 1.1. The operators == and != accept
+     * each form of an IPv6 address, such as "fd00::10".
      */
     private static final JexlArithmetic ARITHMETIC = new JexlArithmetic(true) {
         @Override
         public boolean equals(Object left, Object right) {
             return super.equals(left, right)
-                    || (left instanceof InetAddress && right instanceof CharSequence && super.equals(plain(left), right))
-                    || (right instanceof InetAddress && left instanceof CharSequence && super.equals(left, plain(right)));
+                    || (left instanceof InetAddress && right instanceof CharSequence && sameAddress((InetAddress) left, right.toString()))
+                    || (right instanceof InetAddress && left instanceof CharSequence && sameAddress((InetAddress) right, left.toString()));
+        }
+
+        private boolean sameAddress(InetAddress address, String text) {
+            if (address.getHostAddress().equals(text)) {
+                return true;
+            }
+            if (!IPV6_CHARACTERS.matcher(text).matches()) {
+                return false;
+            }
+            try {
+                // A text with a colon is never a host name, so this does no DNS lookup
+                return address.equals(InetAddress.getByName(text));
+            } catch (UnknownHostException e) {
+                return false;
+            }
         }
 
         // The operators =~ and !~ go through contains(pattern, value)

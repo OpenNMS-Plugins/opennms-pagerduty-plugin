@@ -90,23 +90,23 @@ public class JexlFilterTest {
     }
 
     @Test
+    public void canMatchOnEachFormOfAnIpv6Address() throws UnknownHostException {
+        Alarm alarm = alarmWithAddress("fd00::10");
+        String ip = "alarm.node.ipInterfaces[0].ipAddress";
+        for (String form : new String[] {"fd00::10", "FD00::10", "fd00:0:0:0:0:0:0:10", "fd00:0000::0010", "/fd00:0:0:0:0:0:0:10"}) {
+            assertTrue(form, matches(ip + " == \"" + form + "\"", alarm));
+            assertTrue(form, matches("\"" + form + "\" == " + ip, alarm));
+            assertFalse(form, matches(ip + " != \"" + form + "\"", alarm));
+        }
+        for (String other : new String[] {"fd00::11", "fd00:::10", ":", "10.0.0.1", "example.com", ""}) {
+            assertFalse(other, matches(ip + " == \"" + other + "\"", alarm));
+            assertTrue(other, matches(ip + " != \"" + other + "\"", alarm));
+        }
+    }
+
+    @Test
     public void canMatchOnIpAddress() throws UnknownHostException {
-        Node node = ImmutableNode.newBuilder()
-                .setId(1)
-                .setForeignSource("Requisition-A")
-                .setForeignId("1")
-                .setLabel("node1")
-                .setLocation("Default")
-                .addIpInterface(ImmutableIpInterface.newBuilder()
-                        .setIpAddress(InetAddress.getByName("10.0.0.1"))
-                        .build())
-                .build();
-        Alarm alarm = ImmutableAlarm.newBuilder()
-                .setId(1)
-                .setReductionKey("uei.opennms.org/nodes/nodeDown::1")
-                .setSeverity(Severity.MAJOR)
-                .setNode(node)
-                .build();
+        Alarm alarm = alarmWithAddress("10.0.0.1");
         // The form that filters had to use before version 1.1
         assertTrue(matches("alarm.node.ipInterfaces[0].ipAddress.toString() == \"/10.0.0.1\"", alarm));
         assertTrue(matches("alarm.node.ipInterfaces[0].ipAddress.toString() =~ \"/10\\\\.0\\\\..*\"", alarm));
@@ -122,6 +122,25 @@ public class JexlFilterTest {
         assertTrue(matches(ip + " =~ \"/10\\\\..*\"", alarm));
         assertFalse(matches(ip + " =~ \"192\\\\..*\"", alarm));
         assertFalse(matches(ip + " !~ \"10\\\\..*\"", alarm));
+    }
+
+    private static Alarm alarmWithAddress(String address) throws UnknownHostException {
+        Node node = ImmutableNode.newBuilder()
+                .setId(1)
+                .setForeignSource("Requisition-A")
+                .setForeignId("1")
+                .setLabel("node1")
+                .setLocation("Default")
+                .addIpInterface(ImmutableIpInterface.newBuilder()
+                        .setIpAddress(InetAddress.getByName(address))
+                        .build())
+                .build();
+        return ImmutableAlarm.newBuilder()
+                .setId(1)
+                .setReductionKey("uei.opennms.org/nodes/nodeDown::1")
+                .setSeverity(Severity.MAJOR)
+                .setNode(node)
+                .build();
     }
 
     @Test

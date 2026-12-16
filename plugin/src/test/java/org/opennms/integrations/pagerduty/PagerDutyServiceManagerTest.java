@@ -29,6 +29,7 @@
 package org.opennms.integrations.pagerduty;
 
 import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.empty;
 import static org.hamcrest.Matchers.endsWith;
 import static org.hamcrest.Matchers.equalTo;
@@ -147,18 +148,42 @@ public class PagerDutyServiceManagerTest {
         manager.updated(pid, service("key", "alarm.severity == ==", null));
         assertThat(listeners, empty());
         assertThat(threads(), equalTo(0L));
+    }
 
-        // The same for a service that was valid before
+    @Test
+    public void invalidChangeKeepsThePreviousServiceConfiguration() throws Exception {
+        manager.updated(pid, service("old", MATCH_ALL, "PT0.5S"));
+        listeners.get(0).handleNewOrUpdatedAlarm(alarm(1));
+
         for (Dictionary<String, String> invalid : List.of(
-                service("key", "alarm.severity == ==", null),
-                service("key", MATCH_ALL, "5 minutes"),
+                service("new", "alarm.severity == ==", null),
+                service("new", MATCH_ALL, "5 minutes"),
                 service(null, MATCH_ALL, null))) {
-            manager.updated(pid, service("key", MATCH_ALL, null));
-            assertThat(listeners, hasSize(1));
             manager.updated(pid, invalid);
-            assertThat(listeners, empty());
-            await(() -> threads() == 0);
+            assertThat(listeners, hasSize(1));
+            assertThat(threads(), equalTo(1L));
         }
+
+        // The alarm in hold-down is still sent, and its incident is resolved
+        await(() -> sent.size() == 1);
+        listeners.get(0).handleDeletedAlarm(1, key(1));
+        assertThat(sent.stream().map(PDEvent::getEventAction).collect(Collectors.toList()),
+                contains(PDEventAction.TRIGGER, PDEventAction.RESOLVE));
+        assertThat(sent.stream().map(PDEvent::getRoutingKey).collect(Collectors.toList()), everyItem(equalTo("old")));
+    }
+
+    @Test
+    public void invalidUrlPatternKeepsThePreviousGlobalConfiguration() throws Exception {
+        manager.updated(global("First", "https://onms.example.com/%d"));
+        manager.updated(pid, service("key", MATCH_ALL, "PT0.5S"));
+        listeners.get(0).handleNewOrUpdatedAlarm(alarm(1));
+
+        manager.updated(global("Second", "https://onms.example.com/a%2Fb/%d"));
+        await(() -> !sent.isEmpty());
+
+        assertThat(sent.get(0).getClient(), equalTo("First"));
+        assertThat(sent.get(0).getClientUrl(), equalTo("https://onms.example.com/1"));
+        assertThat(events.stream().map(InMemoryEvent::getUei).collect(Collectors.toList()), everyItem(endsWith("/sendEventSuccessful")));
     }
 
     @Test
@@ -171,10 +196,7 @@ public class PagerDutyServiceManagerTest {
 
         // The longer delay applies to new alarms only
         manager.updated(pid, service("new", "alarm.id != 2", "PT1H"));
-        Hashtable<String, String> global = new Hashtable<>();
-        global.put("client", "New client");
-        global.put("alarmDetailsUrlPattern", "https://onms.example.com/%d");
-        manager.updated(global);
+        manager.updated(global("New client", "https://onms.example.com/%d"));
         assertThat(sent, empty());
 
         // Alarm 3 clears in the hold-down time, so PagerDuty gets nothing for it
@@ -266,6 +288,13 @@ public class PagerDutyServiceManagerTest {
             }
             Thread.sleep(20);
         }
+    }
+
+    private static Dictionary<String, String> global(String client, String alarmDetailsUrlPattern) {
+        Hashtable<String, String> properties = new Hashtable<>();
+        properties.put("client", client);
+        properties.put("alarmDetailsUrlPattern", alarmDetailsUrlPattern);
+        return properties;
     }
 
     private static Dictionary<String, String> service(String routingKey, String filter, String holdDownDelay) {
