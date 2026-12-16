@@ -1,9 +1,9 @@
 = Plugin Configuration
-
 :description: Properties of the OpenNMS PagerDuty plugin: the global settings and the PagerDuty services.
 
 Configure the plugin in the Karaf shell or with files in `$OPENNMS_HOME/etc`.
 A change applies immediately, also to alarms that wait for the xref:alarm-forwarding.adoc#hold-down-timer[hold-down timer].
+A change to `holdDownDelay` applies only to new alarms. An alarm that waits already keeps its send time.
 
 [#global-settings]
 == Global settings

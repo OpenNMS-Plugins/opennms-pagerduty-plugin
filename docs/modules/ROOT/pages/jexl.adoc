@@ -1,5 +1,4 @@
 = JEXL Filter Expressions
-
 :description: Syntax, fields and examples of the JEXL filters that select the alarms for PagerDuty.
 
 The `jexlFilter` property of a xref:configuration.adoc#services[service] selects the alarms that the plugin sends.

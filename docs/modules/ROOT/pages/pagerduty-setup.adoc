@@ -1,5 +1,4 @@
 = PagerDuty Setup
-
 :description: Create an Events API v2 integration in PagerDuty and get its integration key.
 
 The plugin sends alarms to an Events API v2 integration of a PagerDuty service.

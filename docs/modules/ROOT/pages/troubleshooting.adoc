@@ -1,5 +1,4 @@
 = Troubleshooting
-
 :description: Find the cause when the OpenNMS PagerDuty plugin does not create or resolve incidents.
 
 The plugin writes to `$OPENNMS_HOME/logs/karaf.log`.

@@ -1,5 +1,4 @@
 = Installation
-
 :description: Install the OpenNMS PagerDuty plugin from a release or from source.
 
 Install the plugin with its KAR file and enable the Karaf feature.
@@ -8,20 +7,7 @@ Install the plugin with its KAR file and enable the Karaf feature.
 
 === From a release
 
-. Download the latest release from https://github.com/OpenNMS-Plugins/opennms-pagerduty-plugin/releases[GitHub]:
-+
-[source,console]
-----
-wget https://github.com/OpenNMS-Plugins/opennms-pagerduty-plugin/releases/latest/download/opennms-pagerduty-plugin.tar.gz
-----
-
-. Extract the archive and verify the checksum:
-+
-[source,console]
-----
-tar xzf opennms-pagerduty-plugin.tar.gz
-shasum -c shasum256.txt
-----
+Download the file `opennms-pagerduty-plugin-<version>.kar` from the https://github.com/OpenNMS-Plugins/opennms-pagerduty-plugin/releases/latest[latest release] on GitHub.
 
 === From source
 

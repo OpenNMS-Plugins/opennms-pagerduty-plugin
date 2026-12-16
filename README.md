@@ -17,7 +17,7 @@ This plugin is compatible with OpenNMS Horizon 35 or higher (OpenNMS Integration
 
 ## 📖 Documentation
 
-The documentation is on [docs.opennms.com](https://docs.opennms.com/pagerduty/latest/).
+The documentation is in [docs/modules/ROOT/pages](docs/modules/ROOT/pages).
 
 ## 🚀 Quick start
 

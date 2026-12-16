@@ -1,5 +1,4 @@
 = Alarm Forwarding
-
 :description: How the OpenNMS PagerDuty plugin turns alarms into PagerDuty incidents, the hold-down timer and the failure events.
 
 The plugin sends each alarm that matches the xref:jexl.adoc[filter] of a service to PagerDuty.

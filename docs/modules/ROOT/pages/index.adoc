@@ -1,6 +1,5 @@
 = OpenNMS PagerDuty Plugin
 :!sectids:
-
 :description: The OpenNMS PagerDuty plugin sends alarms to PagerDuty, where they become incidents.
 
 The plugin creates PagerDuty incidents from OpenNMS alarms.

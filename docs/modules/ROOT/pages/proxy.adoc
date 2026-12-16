@@ -1,5 +1,4 @@
 = Proxy Servers
-
 :description: Set the HTTP proxy the OpenNMS PagerDuty plugin uses: JVM properties, environment variables and the hosts that connect directly.
 
 This page applies only when OpenNMS reaches the internet through an HTTP proxy.
