@@ -13,10 +13,12 @@ The plugin uses the first of these values that is set:
 . The JVM properties `https.proxyHost` and `https.proxyPort`, with `https.proxyUser` and `https.proxyPassword` for a proxy that needs a login.
 . The environment variable `HTTPS_PROXY` or `https_proxy`.
 . The environment variable `HTTP_PROXY` or `http_proxy`.
+. The default proxy selector of the JVM, for example with `socksProxyHost` or `java.net.useSystemProxies`.
 
 A proxy variable holds a URL that starts with `http://`.
 The plugin does not support TLS to the proxy.
-An `https://` proxy URL or an invalid proxy value stops every PagerDuty call with an error that names the setting.
+If the first value that is set is an `https://` proxy URL or is invalid, every PagerDuty call stops with an error that names the setting.
+The plugin ignores the values after the first one, also when they are invalid.
 For each alarm that it cannot send, the plugin creates a `uei.opennms.org/pagerduty/sendEventFailed` event with this error.
 Correct the value and restart OpenNMS.
 The proxy only opens a tunnel to `events.pagerduty.com` and does not see the content of the requests.

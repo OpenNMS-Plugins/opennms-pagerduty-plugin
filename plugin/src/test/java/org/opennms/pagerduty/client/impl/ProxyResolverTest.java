@@ -36,6 +36,8 @@ import java.io.IOException;
 
 import java.net.InetSocketAddress;
 import java.net.Proxy;
+import java.net.ProxySelector;
+import java.net.SocketAddress;
 import java.net.URI;
 import java.util.Collections;
 import java.util.HashMap;
@@ -54,11 +56,80 @@ public class ProxyResolverTest {
     private static final URI PAGERDUTY = URI.create("https://events.pagerduty.com/v2/enqueue");
 
     @Test
-    public void noConfigurationMeansDirect() {
-        ProxyResolver resolver = new ProxyResolver(new Properties(), Collections.emptyMap());
+    public void noConfigurationUsesTheDefaultSelector() {
+        RecordingSelector jvmDefault = new RecordingSelector();
+        ProxyResolver resolver = new ProxyResolver(new Properties(), Collections.emptyMap(), () -> jvmDefault);
+
+        assertEquals(jvmDefault.proxies, resolver.select(PAGERDUTY));
+        assertEquals("not set, the JVM default applies", resolver.describe());
+        assertNull(resolver.proxyAuthorizationFor("https", jvmDefault.proxies.get(0)));
+
+        resolver.connectFailed(PAGERDUTY, jvmDefault.proxies.get(0).address(), new IOException("refused"));
+        assertEquals(PAGERDUTY, jvmDefault.failed);
+    }
+
+    @Test
+    public void settingsAndBypassListWinOverTheDefaultSelector() {
+        RecordingSelector jvmDefault = new RecordingSelector();
+        ProxyResolver resolver = new ProxyResolver(new Properties(), env("HTTPS_PROXY", "http://proxy.example.com:3128"), () -> jvmDefault);
+        assertProxy(resolver.select(PAGERDUTY), "proxy.example.com", 3128);
+
+        resolver = new ProxyResolver(new Properties(), env("NO_PROXY", ".pagerduty.com"), () -> jvmDefault);
+        assertEquals(Collections.singletonList(Proxy.NO_PROXY), resolver.select(PAGERDUTY));
+    }
+
+    @Test
+    public void noDefaultSelectorMeansDirect() {
+        ProxyResolver resolver = new ProxyResolver(new Properties(), Collections.emptyMap(), () -> null);
 
         assertEquals(Collections.singletonList(Proxy.NO_PROXY), resolver.select(PAGERDUTY));
-        assertEquals("none (direct connection)", resolver.describe());
+    }
+
+    @Test
+    public void invalidSettingWithLowerPriorityIsIgnored() {
+        Properties properties = new Properties();
+        properties.setProperty("https.proxyHost", "jvm-proxy.example.com");
+        properties.setProperty("http.proxyHost", "jvm-proxy.example.com");
+        properties.setProperty("http.proxyPort", "none");
+        ProxyResolver resolver = new ProxyResolver(properties,
+                env("HTTPS_PROXY", "https://proxy.example.com:3128", "HTTP_PROXY", "http://"));
+
+        assertNull(resolver.configurationError("https"));
+        assertProxy(resolver.select(PAGERDUTY), "jvm-proxy.example.com", 443);
+        // The setting for http URLs is invalid, and only these are affected
+        assertTrue(resolver.configurationError("http").contains("http.proxyPort"));
+    }
+
+    @Test
+    public void invalidSettingDoesNotFallBackToALowerPriority() {
+        ProxyResolver resolver = new ProxyResolver(new Properties(),
+                env("HTTPS_PROXY", "https://proxy.example.com", "HTTP_PROXY", "http://proxy.example.com:3128"));
+
+        assertTrue(resolver.configurationError("https").contains("HTTPS_PROXY"));
+        assertNull(resolver.configurationError("http"));
+    }
+
+    @Test
+    public void jvmProxyHostMustBeAHostAndIsNotPrinted() {
+        for (String host : new String[] {"http://svc:secret@proxy.example.com", "svc:secret@proxy.example.com",
+                "svc:secret", "proxy.example.com:3128", "proxy.example.com/secret"}) {
+            ProxyResolver resolver = new ProxyResolver(jvmHost(host), Collections.emptyMap());
+
+            assertEquals("https.proxyHost is not a host name or an IP address", resolver.configurationError("https"));
+            assertFalse(resolver.describe(), resolver.describe().contains("secret"));
+        }
+        for (String host : new String[] {"proxy.example.com", "my_proxy", "192.0.2.1", "fd00::10", "[fd00::10]", "fe80::1%eth0"}) {
+            assertNull(host, new ProxyResolver(jvmHost(host), Collections.emptyMap()).configurationError("https"));
+        }
+    }
+
+    @Test
+    public void proxyUrlPortOutOfRangeIsAnError() {
+        for (String port : new String[] {"0", "65536"}) {
+            ProxyResolver resolver = new ProxyResolver(new Properties(), env("HTTPS_PROXY", "http://proxy.example.com:" + port));
+
+            assertEquals("HTTPS_PROXY port " + port + " is not a valid port", resolver.configurationError("https"));
+        }
     }
 
     @Test
@@ -170,21 +241,21 @@ public class ProxyResolverTest {
 
         ProxyResolver resolver = new ProxyResolver(properties, Collections.emptyMap());
 
-        assertTrue(resolver.configurationError(), resolver.configurationError().contains("https.proxyPort"));
-        assertTrue(resolver.describe(), resolver.describe().startsWith("invalid"));
+        assertTrue(resolver.configurationError("https"), resolver.configurationError("https").contains("https.proxyPort"));
+        assertTrue(resolver.describe(), resolver.describe().startsWith("https via invalid setting"));
     }
 
     @Test
     public void httpsProxyUrlIsAnError() {
         ProxyResolver resolver = new ProxyResolver(new Properties(), env("HTTPS_PROXY", "https://proxy.example.com"));
 
-        assertTrue(resolver.configurationError(), resolver.configurationError().contains("HTTPS_PROXY uses https://"));
+        assertTrue(resolver.configurationError("https"), resolver.configurationError("https").contains("HTTPS_PROXY uses https://"));
     }
 
     @Test
     public void validSettingsHaveNoError() {
-        assertNull(new ProxyResolver(new Properties(), Collections.emptyMap()).configurationError());
-        assertNull(new ProxyResolver(new Properties(), env("HTTPS_PROXY", "http://proxy.example.com:3128")).configurationError());
+        assertNull(new ProxyResolver(new Properties(), Collections.emptyMap()).configurationError("https"));
+        assertNull(new ProxyResolver(new Properties(), env("HTTPS_PROXY", "http://proxy.example.com:3128")).configurationError("https"));
     }
 
     @Test
@@ -193,7 +264,7 @@ public class ProxyResolverTest {
         OkHttpClient client = new OkHttpClient.Builder().addInterceptor(resolver.configurationGuard()).build();
 
         try {
-            client.newCall(new Request.Builder().url("http://127.0.0.1:1/").build()).execute();
+            client.newCall(new Request.Builder().url("https://pagerduty.invalid/").build()).execute();
             fail("expected the request to fail before the connection");
         } catch (IOException e) {
             assertTrue(e.getMessage(), e.getMessage().startsWith("Proxy setting invalid: HTTPS_PROXY uses https://"));
@@ -249,7 +320,43 @@ public class ProxyResolverTest {
     public void invalidProxyValueIsAnError() {
         ProxyResolver resolver = new ProxyResolver(new Properties(), env("HTTPS_PROXY", "http://"));
 
-        assertTrue(resolver.configurationError(), resolver.configurationError().contains("HTTPS_PROXY"));
+        assertTrue(resolver.configurationError("https"), resolver.configurationError("https").contains("HTTPS_PROXY"));
+    }
+
+    @Test
+    public void invalidSettingDoesNotStopAHostThatBypassesTheProxy() {
+        ProxyResolver resolver = new ProxyResolver(new Properties(), env("HTTPS_PROXY", "https://proxy.example.com"));
+        OkHttpClient client = new OkHttpClient.Builder().proxySelector(resolver).addInterceptor(resolver.configurationGuard()).build();
+
+        try {
+            client.newCall(new Request.Builder().url("https://127.0.0.1:1/").build()).execute();
+            fail("expected the connection to fail");
+        } catch (IOException e) {
+            assertFalse(e.getMessage(), e.getMessage().contains("Proxy setting invalid"));
+        }
+    }
+
+    /** Stands in for the default proxy selector of the JVM. */
+    private static class RecordingSelector extends ProxySelector {
+        final List<Proxy> proxies = Collections.singletonList(
+                new Proxy(Proxy.Type.SOCKS, InetSocketAddress.createUnresolved("socks.example.com", 1080)));
+        URI failed;
+
+        @Override
+        public List<Proxy> select(URI uri) {
+            return proxies;
+        }
+
+        @Override
+        public void connectFailed(URI uri, SocketAddress address, IOException e) {
+            failed = uri;
+        }
+    }
+
+    private static Properties jvmHost(String host) {
+        Properties properties = new Properties();
+        properties.setProperty("https.proxyHost", host);
+        return properties;
     }
 
     private static void assertProxy(List<Proxy> proxies, String host, int port) {

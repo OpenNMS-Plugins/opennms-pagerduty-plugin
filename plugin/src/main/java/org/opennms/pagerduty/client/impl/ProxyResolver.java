@@ -30,6 +30,7 @@ package org.opennms.pagerduty.client.impl;
 
 import okhttp3.Authenticator;
 import okhttp3.Credentials;
+import okhttp3.HttpUrl;
 import okhttp3.Interceptor;
 import okhttp3.Request;
 import okhttp3.Response;
@@ -52,6 +53,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
+import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
 /**
@@ -62,8 +64,10 @@ import java.util.regex.Pattern;
  * then {@code HTTP_PROXY}. For an http URL: {@code http.proxyHost}, then {@code HTTP_PROXY}.
  * Upper and lower case variable names are both accepted. A proxy variable holds a URL such as
  * {@code http://user:pass@proxy.example.com:3128}; user and password are URL-decoded. Only a
- * plain HTTP proxy is supported: OkHttp does not speak TLS to a proxy. An {@code https://} proxy
- * URL or an invalid proxy value stops every call with an error, see {@link #configurationGuard()}.
+ * plain HTTP proxy is supported: OkHttp does not speak TLS to a proxy. When the first value that is
+ * set is an {@code https://} proxy URL or is invalid, the calls that need it stop with an error, see
+ * {@link #configurationGuard()}. Without any of these values, the default proxy selector of the JVM
+ * applies, for example for {@code socksProxyHost} or {@code java.net.useSystemProxies}.
  * Hosts listed in {@code NO_PROXY} (comma separated, a name or a leading dot also matches
  * subdomains) or {@code http.nonProxyHosts} (pipe separated, exact names or {@code *} wildcards,
  * like the JDK) connect directly, as do localhost addresses.
@@ -72,6 +76,34 @@ public final class ProxyResolver extends ProxySelector {
 
     private static final Logger LOG = LoggerFactory.getLogger(ProxyResolver.class);
     private static final List<Proxy> DIRECT = Collections.singletonList(Proxy.NO_PROXY);
+
+    // A URL, a user or a port in a JVM host property. A colon is valid only in an IPv6 literal
+    private static final Pattern NOT_A_HOST = Pattern.compile(".*[/@?#\\\\\\s].*");
+    private static final Pattern IPV6_LITERAL = Pattern.compile("\\[?[0-9A-Fa-f.]*:[0-9A-Fa-f.]*:[0-9A-Fa-f:.]*(%[^\\]]+)?\\]?");
+
+    /** A proxy setting that has a value: the proxy, or the reason why the value cannot be used. */
+    static final class ProxySetting {
+        final ProxyEntry entry;
+        final String error;
+
+        private ProxySetting(ProxyEntry entry, String error) {
+            this.entry = entry;
+            this.error = error;
+        }
+
+        static ProxySetting valid(ProxyEntry entry) {
+            return new ProxySetting(entry, null);
+        }
+
+        static ProxySetting invalid(String error) {
+            return new ProxySetting(null, error);
+        }
+
+        @Override
+        public String toString() {
+            return error != null ? "invalid setting (" + error + ")" : entry.toString();
+        }
+    }
 
     /** A proxy with the credentials that apply to it. */
     static final class ProxyEntry {
@@ -121,11 +153,12 @@ public final class ProxyResolver extends ProxySelector {
         }
     }
 
-    private final ProxyEntry httpsProxy;
-    private final ProxyEntry httpProxy;
+    /** The first setting that has a value, or null when there is none. */
+    private final ProxySetting httpsProxy;
+    private final ProxySetting httpProxy;
     private final List<NoProxyEntry> noProxy;
-    /** Why the proxy settings cannot be used, or null when they are valid. */
-    private final String configurationError;
+    /** Selects the proxy when no setting has a value. */
+    private final Supplier<ProxySelector> defaultSelector;
 
     /** Resolves from the system properties and the environment of this JVM. */
     public static ProxyResolver fromEnvironment() {
@@ -133,41 +166,50 @@ public final class ProxyResolver extends ProxySelector {
     }
 
     ProxyResolver(Properties properties, Map<String, String> env) {
-        List<String> errors = new ArrayList<>();
-        ProxyEntry httpsFromJvm = fromJvm(properties, "https", 443, errors);
-        ProxyEntry httpFromJvm = fromJvm(properties, "http", 80, errors);
-        ProxyEntry httpsFromEnv = fromEnv(env, "HTTPS_PROXY", errors);
-        ProxyEntry httpFromEnv = fromEnv(env, "HTTP_PROXY", errors);
+        this(properties, env, ProxySelector::getDefault);
+    }
 
-        this.httpsProxy = first(httpsFromJvm, httpsFromEnv, httpFromEnv);
-        this.httpProxy = first(httpFromJvm, httpFromEnv);
+    ProxyResolver(Properties properties, Map<String, String> env, Supplier<ProxySelector> defaultSelector) {
+        ProxySetting httpFromEnv = fromEnv(env, "HTTP_PROXY");
+        this.httpsProxy = first(fromJvm(properties, "https", 443), fromEnv(env, "HTTPS_PROXY"), httpFromEnv);
+        this.httpProxy = first(fromJvm(properties, "http", 80), httpFromEnv);
         this.noProxy = noProxyList(properties, env);
-        this.configurationError = errors.isEmpty() ? null : String.join("; ", errors);
-        if (configurationError != null) {
-            LOG.error("Proxy setting invalid: {}", configurationError);
+        this.defaultSelector = defaultSelector;
+        for (String scheme : Arrays.asList("https", "http")) {
+            String error = configurationError(scheme);
+            if (error != null) {
+                LOG.error("Proxy setting invalid for {} URLs: {}", scheme, error);
+            }
         }
     }
 
-    /** Why the proxy settings cannot be used, or null when they are valid. */
-    public String configurationError() {
-        return configurationError;
+    private ProxySetting settingFor(String scheme) {
+        return "https".equalsIgnoreCase(scheme) ? httpsProxy : httpProxy;
+    }
+
+    /** Why the proxy setting for this URL scheme cannot be used, or null when it is valid or not set. */
+    public String configurationError(String scheme) {
+        ProxySetting setting = settingFor(scheme);
+        return setting != null ? setting.error : null;
     }
 
     /**
-     * Stops every request with an error while the proxy settings are invalid. A wrong value
-     * must not lead to a direct connection that the network may not allow.
+     * Stops each request that needs an invalid proxy setting. A wrong value must not lead to a
+     * direct connection that the network may not allow.
      */
     public Interceptor configurationGuard() {
         return chain -> {
-            if (configurationError != null) {
-                throw new IOException("Proxy setting invalid: " + configurationError + ". Fix the value and restart OpenNMS.");
+            HttpUrl url = chain.request().url();
+            String error = configurationError(url.scheme());
+            if (error != null && !bypasses(url.host())) {
+                throw new IOException("Proxy setting invalid: " + error + ". Fix the value and restart OpenNMS.");
             }
             return chain.proceed(chain.request());
         };
     }
 
-    private static ProxyEntry first(ProxyEntry... candidates) {
-        for (ProxyEntry candidate : candidates) {
+    private static ProxySetting first(ProxySetting... candidates) {
+        for (ProxySetting candidate : candidates) {
             if (candidate != null) {
                 return candidate;
             }
@@ -175,31 +217,35 @@ public final class ProxyResolver extends ProxySelector {
         return null;
     }
 
-    private static ProxyEntry fromJvm(Properties properties, String scheme, int defaultPort, List<String> errors) {
-        String host = trimToNull(properties.getProperty(scheme + ".proxyHost"));
+    private static ProxySetting fromJvm(Properties properties, String scheme, int defaultPort) {
+        String source = scheme + ".proxyHost";
+        String host = trimToNull(properties.getProperty(source));
         if (host == null) {
             return null;
+        }
+        if (NOT_A_HOST.matcher(host).matches() || (host.contains(":") && !IPV6_LITERAL.matcher(host).matches())) {
+            // The value is never printed, since a URL here can carry the proxy password
+            return ProxySetting.invalid(source + " is not a host name or an IP address");
         }
         int port = defaultPort;
         String portValue = trimToNull(properties.getProperty(scheme + ".proxyPort"));
         if (portValue != null) {
             try {
                 port = Integer.parseInt(portValue);
-                if (port < 1 || port > 65535) {
-                    throw new NumberFormatException("out of range");
-                }
             } catch (NumberFormatException e) {
-                errors.add(scheme + ".proxyPort '" + portValue + "' is not a valid port");
-                return null;
+                port = -1;
+            }
+            if (!isValidPort(port)) {
+                return ProxySetting.invalid(scheme + ".proxyPort '" + portValue + "' is not a valid port");
             }
         }
-        return new ProxyEntry(host, port,
+        return ProxySetting.valid(new ProxyEntry(host, port,
                 trimToNull(properties.getProperty(scheme + ".proxyUser")),
                 properties.getProperty(scheme + ".proxyPassword"),
-                scheme + ".proxyHost");
+                source));
     }
 
-    private static ProxyEntry fromEnv(Map<String, String> env, String name, List<String> errors) {
+    private static ProxySetting fromEnv(Map<String, String> env, String name) {
         String value = trimToNull(env.get(name));
         String source = name;
         if (value == null) {
@@ -214,14 +260,15 @@ public final class ProxyResolver extends ProxySelector {
             URI uri = URI.create(value.contains("://") ? value : "http://" + value);
             // The value is never printed, since it can carry the proxy password
             if (uri.getHost() == null) {
-                errors.add(source + " has no host");
-                return null;
+                return ProxySetting.invalid(source + " has no host");
             }
             if (!"http".equalsIgnoreCase(uri.getScheme())) {
-                errors.add(source + " uses " + uri.getScheme() + "://, only an http:// proxy URL is supported");
-                return null;
+                return ProxySetting.invalid(source + " uses " + uri.getScheme() + "://, only an http:// proxy URL is supported");
             }
             int port = uri.getPort() != -1 ? uri.getPort() : 80;
+            if (!isValidPort(port)) {
+                return ProxySetting.invalid(source + " port " + port + " is not a valid port");
+            }
             String user = null;
             String password = null;
             if (uri.getRawUserInfo() != null) {
@@ -229,11 +276,14 @@ public final class ProxyResolver extends ProxySelector {
                 user = decode(parts[0]);
                 password = parts.length > 1 ? decode(parts[1]) : "";
             }
-            return new ProxyEntry(uri.getHost(), port, user, password, source);
+            return ProxySetting.valid(new ProxyEntry(uri.getHost(), port, user, password, source));
         } catch (IllegalArgumentException e) {
-            errors.add(source + " is not a valid proxy URL");
-            return null;
+            return ProxySetting.invalid(source + " is not a valid proxy URL");
         }
+    }
+
+    private static boolean isValidPort(int port) {
+        return port >= 1 && port <= 65535;
     }
 
     private static List<NoProxyEntry> noProxyList(Properties properties, Map<String, String> env) {
@@ -281,11 +331,19 @@ public final class ProxyResolver extends ProxySelector {
         if (uri == null || uri.getHost() == null) {
             return DIRECT;
         }
-        ProxyEntry entry = "https".equalsIgnoreCase(uri.getScheme()) ? httpsProxy : httpProxy;
-        if (entry == null || bypasses(uri.getHost())) {
+        if (bypasses(uri.getHost())) {
             return DIRECT;
         }
-        return Collections.singletonList(entry.proxy);
+        ProxySetting setting = settingFor(uri.getScheme());
+        if (setting == null) {
+            ProxySelector selector = defaultSelector.get();
+            return selector != null ? selector.select(uri) : DIRECT;
+        }
+        if (setting.error != null) {
+            // The guard stops these requests before they get here
+            throw new IllegalStateException("Proxy setting invalid: " + setting.error);
+        }
+        return Collections.singletonList(setting.entry.proxy);
     }
 
     boolean bypasses(String host) {
@@ -332,6 +390,14 @@ public final class ProxyResolver extends ProxySelector {
 
     @Override
     public void connectFailed(URI uri, SocketAddress address, IOException e) {
+        if (uri != null && settingFor(uri.getScheme()) == null) {
+            // The default selector chose this proxy, and can use the failure to choose a different one
+            ProxySelector selector = defaultSelector.get();
+            if (selector != null) {
+                selector.connectFailed(uri, address, e);
+            }
+            return;
+        }
         LOG.warn("Connection to {} through proxy {} failed: {}", uri != null ? uri.getHost() : "?", address, e.getMessage());
     }
 
@@ -359,7 +425,8 @@ public final class ProxyResolver extends ProxySelector {
      * address with different credentials, so the lookup follows the route, not the address.
      */
     String proxyAuthorizationFor(String scheme, Proxy proxy) {
-        ProxyEntry entry = "https".equalsIgnoreCase(scheme) ? httpsProxy : httpProxy;
+        ProxySetting setting = settingFor(scheme);
+        ProxyEntry entry = setting != null ? setting.entry : null;
         if (entry != null && entry.user != null && entry.matches(proxy)) {
             return Credentials.basic(entry.user, entry.password != null ? entry.password : "");
         }
@@ -368,11 +435,8 @@ public final class ProxyResolver extends ProxySelector {
 
     /** A one-line description for the log. Never includes a password. */
     public String describe() {
-        if (configurationError != null) {
-            return "invalid (" + configurationError + ")";
-        }
         if (httpsProxy == null && httpProxy == null) {
-            return "none (direct connection)";
+            return "not set, the JVM default applies";
         }
         StringBuilder text = new StringBuilder();
         if (httpsProxy != null) {
